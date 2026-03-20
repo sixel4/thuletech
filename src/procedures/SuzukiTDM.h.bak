@@ -1,0 +1,241 @@
+/*
+ * SuzukiTDM.h — Simulador TDM Suzuki v3.0
+ * ThuleTech HackTools v5.3
+ *
+ * Protocolo Suzuki TDM Replacement — FSM ESTRICTA de 3 fases:
+ *
+ *   Fase A (COUNTDOWN): 5→0 segundos, preparación, NO TX en bus.
+ *                        Usuario sincroniza giro de llave.
+ *
+ *   Fase B (TRIGGER):   Sub-FSM non-blocking:
+ *     B.0 HV_WAKEUP   — Pulso 12V en CANH (TJA1054T WAKE=LOW)
+ *     B.1 BURST_621    — Exactamente 3× 0x621 (DLC:4, 01 BD DF DB)
+ *                        20ms entre cada burst (non-blocking millis)
+ *     B.2 FIRST_641    — Primer 0x641 enviado → transición a Fase C
+ *     ⚠ 0x621 se BLOQUEA permanentemente al salir de B.1
+ *        trigger_complete_ = true → NUNCA MÁS se envía 0x621
+ *
+ *   Fase C (LOOP):      SOLO 0x641 cada N ms (100-200ms configurable).
+ *                        0x621 está PROHIBIDO. Monitorea BCM 0x241.
+ *                        Modos: STANDARD / ROLLING / REACTIVE / BURST
+ *
+ * SWCAN IDs:
+ *   0x641 = TDM→BCM Response/Keep-alive (Phase C only)
+ *   0x241 = BCM→TDM Challenge (listen always)
+ *   0x621 = TDM Wake-up/Presence (Phase B ONLY, exactly 3×)
+ *   0x1F9 = Security Status
+ *   0x0F8 = Immobilizer Handshake
+ *
+ * NVS ZENKAI: BCM response data persisted for CRM sync.
+ *
+ * Nota: No requiere CAN (MCP2515). Solo SWCAN (TJA1054T).
+ *       Todo basado en millis() — NUNCA delay().
+ */
+#ifndef SUZUKI_TDM_H
+#define SUZUKI_TDM_H
+
+#include <Arduino.h>
+
+// Forward declarations
+class SWCANDriver;
+
+// ═══ Fases del procedimiento — FSM ESTRICTA ═══
+enum SuzukiTDMPhase : uint8_t {
+    STDM_IDLE       = 0,   // Inactivo — esperando start()
+    STDM_COUNTDOWN  = 1,   // Fase A: Cuenta regresiva 5→0, NO TX
+    STDM_TRIGGER    = 2,   // Fase B: HV Wake-up + 3× 0x621 + primer 0x641
+    STDM_LOOP       = 3    // Fase C: SOLO 0x641 — 0x621 PROHIBIDO
+};
+
+// ═══ Sub-estados de Fase B (TRIGGER) — Non-blocking ═══
+enum TriggerSubPhase : uint8_t {
+    TRIG_HV_WAKEUP   = 0,  // B.0: Ejecutando HV wake-up (delegado a SWCAN)
+    TRIG_BURST_621   = 1,  // B.1: Enviando 3× 0x621 con 20ms gaps
+    TRIG_FIRST_641   = 2,  // B.2: Primer 0x641 → transición a LOOP
+    TRIG_DONE        = 3   // B.3: Completado — nunca más 0x621
+};
+
+// ═══ Modos de loop (Fase C) ═══
+enum SuzukiTDMMode : uint8_t {
+    SMODE_STANDARD  = 0,   // Envío periódico constante (default)
+    SMODE_ROLLING   = 1,   // Rolling counter en byte 4 o 5
+    SMODE_REACTIVE  = 2,   // Solo responde cuando llega 0x241
+    SMODE_BURST     = 3    // Ráfaga de 5 + silencio de 1s
+};
+
+// ═══ Intervalos preconfigurados ═══
+enum SuzukiTDMSpeed : uint8_t {
+    SSPEED_FAST     = 0,   // 100ms — Alta prioridad / Export
+    SSPEED_STANDARD = 1,   // 200ms — Estándar TDM
+    SSPEED_SLOW     = 2    // 500ms — Bajo consumo / Antiguo
+};
+
+// ═══ Eventos para el log ═══
+struct SuzukiTDMEvent {
+    uint32_t timestamp_ms;
+    uint8_t  phase;
+    char     detail[48];
+};
+
+// ═══ Estadísticas del procedimiento ═══
+struct SuzukiTDMStats {
+    uint32_t frames_641_sent;    // Total de 0x641 enviados (Phase C)
+    uint32_t frames_621_sent;    // Total de 0x621 enviados (Phase B only, max 3)
+    uint32_t frames_failed;      // Envíos fallidos
+    uint32_t bcm_challenges;     // 0x241 recibidos del BCM
+    uint32_t cycles_completed;   // Ciclos completados
+    uint32_t total_on_time_ms;   // Tiempo total con key ON
+    uint8_t  rolling_counter;    // Valor actual del rolling counter
+    bool     bcm_responding;     // BCM está contestando
+    bool     security_light_off; // Luz de seguridad apagada
+    bool     handshake_ok;       // Handshake 0xF8 detectado
+    bool     bcm_pulse_pending;  // Para modo REACTIVE: hay RX pendiente
+};
+
+// ═══ Datos Zenkai (NVS persistence) ═══
+struct SuzukiZenkai {
+    bool     bcm_responded;      // ¿BCM contestó al menos una vez?
+    bool     handshake_achieved; // ¿Handshake 0xF8 logrado?
+    bool     security_off;       // ¿Luz de seguridad apagada?
+    uint32_t total_641_sent;     // Total histórico 0x641
+    uint32_t total_621_sent;     // Total histórico 0x621 (should be 3 per run)
+    uint32_t total_attempts;     // Intentos de procedimiento
+    uint32_t last_attempt_ms;    // Duración del último intento
+    uint8_t  last_bcm_data[8];   // Últimos datos BCM 0x241 recibidos
+    uint8_t  last_bcm_len;       // Longitud del último BCM data
+};
+
+class SuzukiTDM {
+public:
+    SuzukiTDM(SWCANDriver* swcan);
+
+    // ── Control del procedimiento ──
+    void start();               // Inicia countdown 5→0
+    void stop();                // Detiene todo inmediatamente
+    void update();              // Llamar desde loop() — no bloquea
+
+    // ── Estado ──
+    bool isRunning() const { return running_; }
+    SuzukiTDMPhase getPhase() const { return phase_; }
+    const char* getPhaseName() const;
+    const char* getModeName() const;
+    uint8_t getCountdown() const;
+    uint32_t getElapsedSeconds() const;
+    uint32_t getLoopElapsedMs() const;
+    const SuzukiTDMStats& getStats() const { return stats_; }
+    SuzukiTDMMode getMode() const { return mode_; }
+    uint32_t getInterval() const { return interval_ms_; }
+    bool isTriggerComplete() const { return trigger_complete_; }
+
+    // ── Configuración del payload ──
+    void setPayload(const uint8_t* data, uint8_t len);
+    void setPayloadByte(uint8_t index, uint8_t value);
+    void setCountdownSeconds(uint8_t sec) { countdown_total_ = sec; }
+    void setWakeupCount(uint8_t n) { wakeup_count_ = (n < 1) ? 1 : (n > 10 ? 10 : n); }
+
+    // ── Configuración de timing ──
+    void setSpeed(SuzukiTDMSpeed spd);
+    void setInterval(uint32_t ms);
+
+    // ── Modos de operación (Fase C) ──
+    void setMode(SuzukiTDMMode m);
+    void setRollingByte(uint8_t idx) { rolling_byte_idx_ = (idx > 7) ? 4 : idx; }
+
+    // ── Payload presets ──
+    void setPayloadUSA();
+    void setPayloadCanadian();
+
+    // ── Re-sync (reiniciar desde Fase A) ──
+    void requestResync();
+
+    // ── HV Wake-Up bypass (para cuando llave ON ya despertó ECUs) ──
+    void setSkipHvWakeUp(bool skip) { skipHv_ = skip; }
+    bool getSkipHvWakeUp() const { return skipHv_; }
+
+    // ── NVS Zenkai ──
+    void saveZenkaiToNVS();
+    void loadZenkaiFromNVS();
+    const SuzukiZenkai& getZenkai() const { return zenkai_; }
+
+    // ── Feed de frames desde BusQueue (reemplaza lectura directa TWAI) ──
+    void feedFrame(uint32_t id, const uint8_t* data, uint8_t len);
+
+    // ── JSON status ──
+    String buildStatusJSON() const;
+
+    // ── Event log ──
+    static const uint8_t MAX_EVENTS = 32;
+    const SuzukiTDMEvent* getEvents() const { return events_; }
+    uint8_t getEventCount() const { return eventCount_; }
+
+private:
+    SWCANDriver* swcan_;
+
+    // Estado principal
+    bool running_ = false;
+    SuzukiTDMPhase phase_ = STDM_IDLE;
+    SuzukiTDMMode mode_ = SMODE_STANDARD;
+    SuzukiTDMStats stats_ = {};
+
+    // ═══ LOCKOUT: 0x621 bloqueado después de Fase B ═══
+    bool trigger_complete_ = false;  // true → 0x621 NUNCA MÁS
+    bool skipHv_ = false;            // true → saltar HV Wake-Up (llave ON)
+
+    // ═══ Fase B sub-FSM (non-blocking) ═══
+    TriggerSubPhase trigSub_   = TRIG_HV_WAKEUP;
+    uint8_t         trigBurstIdx_ = 0;       // 0x621 enviados en este trigger
+    uint32_t        trigLastMs_   = 0;       // Timestamp del último sub-step
+    bool            trigHvDone_   = false;    // HV wake-up ya ejecutado
+
+    // Timing principal
+    uint32_t proc_start_ms_ = 0;
+    uint32_t phase_start_ms_ = 0;
+    uint32_t last_tx_ms_ = 0;
+    uint32_t last_rx_ms_ = 0;
+    uint32_t loop_start_ms_ = 0;
+    uint32_t last_status_ms_ = 0;
+
+    // Burst mode state (Phase C BURST mode)
+    uint8_t  burst_count_ = 0;
+    uint32_t burst_pause_start_ = 0;
+    bool     burst_in_pause_ = false;
+
+    // Configuración
+    uint32_t interval_ms_ = 200;      // Intervalo LOOP (100-200ms)
+    uint8_t  countdown_total_ = 5;    // Segundos de countdown
+    uint8_t  wakeup_count_ = 3;       // Cantidad de 0x621 en trigger (exactly 3)
+    uint8_t  rolling_byte_idx_ = 4;   // Qué byte tiene rolling counter
+
+    // Payload TDM 0x641 (DLC:8)
+    uint8_t payload_[8] = {0x01, 0xBD, 0xDF, 0xDB, 0x40, 0x00, 0x00, 0x00};
+    uint8_t payload_len_ = 8;
+
+    // SWCAN IDs
+    static const uint32_t ID_TDM_RESPONSE    = 0x641;
+    static const uint32_t ID_BCM_CHALLENGE   = 0x241;
+    static const uint32_t ID_TDM_PRESENCE    = 0x621;
+    static const uint32_t ID_SECURITY_STATUS = 0x1F9;
+    static const uint32_t ID_IMMOBILIZER     = 0x0F8;
+
+    // NVS Zenkai
+    SuzukiZenkai zenkai_ = {};
+
+    // Event log
+    SuzukiTDMEvent events_[MAX_EVENTS];
+    uint8_t eventCount_ = 0;
+
+    // ── Internos ──
+    void transitionTo(SuzukiTDMPhase newPhase);
+    bool sendTDMFrame();            // Envía 0x641 ONLY (Phase C)
+    bool send621Frame();            // Envía 0x621 ONLY (Phase B, guarded)
+    void phaseB_update(uint32_t now);  // Sub-FSM de Fase B
+    void loopStandard(uint32_t now);
+    void loopRolling(uint32_t now);
+    void loopReactive(uint32_t now);
+    void loopBurst(uint32_t now);
+    void readSWCAN();
+    void pushEvent(const char* detail);
+    void printProgress();
+};
+
+#endif

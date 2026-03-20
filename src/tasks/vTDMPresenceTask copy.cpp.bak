@@ -1,0 +1,844 @@
+/*
+ * vTDMPresenceTask.cpp — Tarea FreeRTOS Core 0 para TDM Presence continuo
+ * ThuleTech HackTools v5.5
+ * 
+ * ═══════════════════════════════════════════════════════════════
+ *  OBJETIVO: Enviar ID 0x621 CONTINUAMENTE con Rolling Counter
+ * ═══════════════════════════════════════════════════════════════
+ *  - Core 0 (dedicado, sin interferir con loop())
+ *  - Prioridad ALTA (5) para timing preciso 40ms
+ *  - Rolling Counter automático (0-15 cíclico)
+ *  - Byte 0 (Status) modificable en tiempo real por scanner
+ *  - NUNCA se pausa (protocolo PK3+ anti-replay)
+ */
+
+#include <Arduino.h>
+#include <freertos/semphr.h>
+#include <Preferences.h>
+#include "drivers/SWCAN_Driver.h"
+
+// ═══════════════════════════════════════════════════════════════
+//  MUTEX SWCAN BUS — Evita colisiones TDM (0x621) vs UDS (0x244)
+// ═══════════════════════════════════════════════════════════════
+static SemaphoreHandle_t xSwcanBusMutex = nullptr;
+
+// ═══════════════════════════════════════════════════════════════
+//  VARIABLES GLOBALES (compartidas thread-safe con Core 1)
+// ═══════════════════════════════════════════════════════════════
+
+// Payload TDM (modificable desde Core 1)
+static volatile uint8_t g_tdm_status_byte = 0x05;  // Byte 0: Key Authenticated (0x05)
+static volatile uint8_t g_tdm_key_id[4] = {0xBD, 0xDF, 0xDB, 0x40};  // Bytes 1-4
+static volatile uint8_t g_tdm_vin_byte5 = 0x10;  // Byte 5: VIN Check high
+static volatile uint8_t g_tdm_vin_byte6 = 0x73;  // Byte 6: VIN Check low
+static volatile uint8_t g_rolling_counter = 0;
+// Payload personalizado completo (opcional)
+static volatile uint8_t g_tdm_custom_payload[8] = {0x05, 0xBD, 0xDF, 0xDB, 0x40, 0x10, 0x73, 0x00};
+static volatile bool g_tdm_use_custom_payload = false;
+// Auto-ClearDTC state
+static volatile bool g_autoClearDTCDone = false;
+static volatile uint32_t g_autoClearDTCDelayMs = 5000; // Wait 5s after boot before clearing
+
+// ═══ CAN MESSAGE IDs (CONFIGURABLES EN TIEMPO REAL) ═══
+// Usuario puede cambiar estos IDs para experimentar
+static volatile uint16_t g_tdm_id_presence = 0x631;  // ID para "módulo vivo" (0x631 o 0x641)
+static volatile uint16_t g_tdm_id_security = 0x621;  // ID para "llave autorizada" (0x621 o 0x624)
+static volatile uint16_t g_tdm_id_secondary = 0x62C; // ID secundario (opcional)
+
+// Control de tarea
+static TaskHandle_t tdmTaskHandle = nullptr;
+static volatile bool tdmTaskRunning = false;
+static volatile uint32_t tdmTxCount = 0;
+static volatile uint32_t tdmTxInterval = 40;  // Configurable (default 40ms)
+
+// Referencia al driver SWCAN (pasada al iniciar)
+static SWCANDriver* tdmSwcanDriver = nullptr;
+
+// Estadísticas
+static volatile uint32_t tdmLastTxMs = 0;
+static volatile bool tdmTxEnabled = true;  // Habilitar/deshabilitar TX
+
+// ═══════════════════════════════════════════════════════════════
+//  TAREA PRINCIPAL (Core 1 — TWAI driver)
+// ═══════════════════════════════════════════════════════════════
+
+void vTDMPresenceTask(void *pvParameters) {
+    Serial.println("╔════════════════════════════════════════════════╗");
+    Serial.println("║  🚀 TDM PRESENCE TASK INICIADA (Core 1)       ║");
+    Serial.println("║  Prioridad: ALTA (5)                          ║");
+    Serial.println("║  Intervalo: 40ms (25 Hz)                      ║");
+    Serial.println("║  Rolling Counter: 4-bit (0-15)                ║");
+    Serial.println("╚════════════════════════════════════════════════╝");
+    
+    tdmTaskRunning = true;
+    uint8_t local_counter = 0;  // 🔧 CONTADOR LOCAL (sin conflictos)
+    
+    while (tdmTaskRunning) {
+        if (tdmTxEnabled && tdmSwcanDriver) {
+            // 🔒 MUTEX: Solo enviar si el bus no está ocupado por UDS
+            bool gotMutex = true;
+            if (xSwcanBusMutex) {
+                gotMutex = (xSemaphoreTake(xSwcanBusMutex, pdMS_TO_TICKS(5)) == pdTRUE);
+            }
+            
+            if (gotMutex) {
+                // Construir payload — usar personalizado si está habilitado
+                uint8_t frame[8];
+                if (g_tdm_use_custom_payload) {
+                    // Payload personalizado completo
+                    memcpy(frame, (uint8_t*)g_tdm_custom_payload, 8);
+                    // Aplicar rolling counter al byte 7 si es 0x00 (placeholder)
+                    if (frame[7] == 0x00) {
+                        frame[7] = local_counter;
+                    }
+                } else {
+                    // Payload estándar (NVS-backed)
+                    frame[0] = (uint8_t)g_tdm_status_byte;
+                    frame[1] = (uint8_t)g_tdm_key_id[0];
+                    frame[2] = (uint8_t)g_tdm_key_id[1];
+                    frame[3] = (uint8_t)g_tdm_key_id[2];
+                    frame[4] = (uint8_t)g_tdm_key_id[3];
+                    frame[5] = (uint8_t)g_tdm_vin_byte5;
+                    frame[6] = (uint8_t)g_tdm_vin_byte6;
+                    frame[7] = local_counter;
+                }
+                
+                // Enviar al bus SWCAN (usar ID configurable)
+                tdmSwcanDriver->sendMessage(g_tdm_id_security, frame, 8);
+                
+                if (xSwcanBusMutex) xSemaphoreGive(xSwcanBusMutex);
+                
+                // Incremento cíclico ATÓMICO (0-15 estricto)
+                local_counter = (local_counter + 1) & 0x0F;
+                
+                // Estadísticas
+                tdmTxCount++;
+                tdmLastTxMs = millis();
+                g_rolling_counter = local_counter;
+                
+                // Log DETALLADO — primeros 20 frames y cada 50 después
+                if (tdmTxCount <= 20 || tdmTxCount % 50 == 0) {
+                    Serial.printf("[TDM-0x%03X-TX] #%lu @ %lums → %02X %02X %02X %02X %02X %02X %02X %02X ✓\n", 
+                                 g_tdm_id_security,
+                                 tdmTxCount,
+                                 millis(),
+                                 g_tdm_status_byte,
+                                 g_tdm_key_id[0],
+                                 g_tdm_key_id[1],
+                                 g_tdm_key_id[2],
+                                 g_tdm_key_id[3],
+                                 g_tdm_vin_byte5,
+                                 g_tdm_vin_byte6,
+                                 local_counter);
+                }
+            }
+            // Si no obtuvo mutex, simplemente skip este ciclo (UDS tiene prioridad)
+        }
+        
+        // Espera precisa (FreeRTOS)
+        vTaskDelay(pdMS_TO_TICKS(tdmTxInterval));
+    }
+    
+    Serial.println("[TDM TASK] ⏹ Finalizando...");
+    vTaskDelete(NULL);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  API PÚBLICA (llamadas desde Core 1)
+// ═══════════════════════════════════════════════════════════════
+
+void startTDMPresenceTask(SWCANDriver* swcan) {
+    if (tdmTaskHandle != nullptr) {
+        Serial.println("[TDM] ⚠️  Tarea ya iniciada");
+        return;
+    }
+    
+    if (!swcan || !swcan->isInitialized()) {
+        Serial.println("[TDM] ❌ SWCAN no inicializado");
+        return;
+    }
+    
+    // Crear mutex si no existe
+    if (!xSwcanBusMutex) {
+        xSwcanBusMutex = xSemaphoreCreateMutex();
+        Serial.println("[TDM] 🔒 SWCAN Bus Mutex creado");
+    }
+    
+    tdmSwcanDriver = swcan;
+    
+    BaseType_t result = xTaskCreatePinnedToCore(
+        vTDMPresenceTask,       // Función
+        "TDM_Presence",         // Nombre
+        4096,                   // Stack (4KB)
+        NULL,                   // Parámetros
+        5,                      // Prioridad ALTA
+        &tdmTaskHandle,         // Handle
+        1                       // Core 1 (TWAI driver está en Core 1)
+    );
+    
+    if (result == pdPASS) {
+        Serial.println("✅ TDM Presence Task creada en Core 1");
+    } else {
+        Serial.println("❌ Error creando TDM Task");
+        tdmTaskHandle = nullptr;
+    }
+}
+
+void stopTDMPresenceTask() {
+    if (tdmTaskHandle == nullptr) {
+        Serial.println("[TDM] ⚠️  Tarea no está activa");
+        return;
+    }
+    
+    tdmTaskRunning = false;
+    delay(100);  // Esperar a que termine
+    tdmTaskHandle = nullptr;
+    
+    Serial.println("⏹ TDM Presence Task detenida");
+}
+
+bool isTDMPresenceTaskRunning() {
+    return (tdmTaskHandle != nullptr && tdmTaskRunning);
+}
+
+// ─────────────────────────────────────────────────────────────
+//  MODIFICACIÓN DE PAYLOAD (thread-safe)
+// ─────────────────────────────────────────────────────────────
+
+void setTDMStatusByte(uint8_t value) {
+    // Limitar rango a valores de operación real (0x00-0x10)
+    if (value > 0x10) {
+        Serial.printf("[TDM] ⚠ Byte0 0x%02X fuera de rango, limitado a 0x10\n", value);
+        value = 0x10;
+    }
+    g_tdm_status_byte = value;
+    Serial.printf("[TDM] Byte 0 → 0x%02X\n", value);
+}
+
+void setTDMKeyID(const uint8_t* keyId, uint8_t len) {
+    if (len > 4) len = 4;
+    for (uint8_t i = 0; i < len; i++) {
+        g_tdm_key_id[i] = keyId[i];
+    }
+    Serial.printf("[TDM] Key ID → %02X %02X %02X %02X\n",
+                 g_tdm_key_id[0], g_tdm_key_id[1], 
+                 g_tdm_key_id[2], g_tdm_key_id[3]);
+}
+
+void setTDMInterval(uint32_t intervalMs) {
+    if (intervalMs < 20) intervalMs = 20;   // Mínimo 20ms
+    if (intervalMs > 500) intervalMs = 500; // Máximo 500ms
+    tdmTxInterval = intervalMs;
+    Serial.printf("[TDM] Intervalo → %lums\n", intervalMs);
+}
+
+void enableTDMTx(bool enable) {
+    tdmTxEnabled = enable;
+    Serial.printf("[TDM] TX %s\n", enable ? "HABILITADO" : "DESHABILITADO");
+}
+
+void resetTDMRollingCounter() {
+    g_rolling_counter = 0;
+    Serial.println("[TDM] Rolling Counter reseteado a 0");
+}
+
+void setTDMVINByte5(uint8_t value) {
+    g_tdm_vin_byte5 = value;
+    Serial.printf("[TDM] Byte 5 (VIN) → 0x%02X\n", value);
+}
+
+void setTDMVINByte6(uint8_t value) {
+    g_tdm_vin_byte6 = value;
+    Serial.printf("[TDM] Byte 6 (VIN) → 0x%02X\n", value);
+}
+
+// ─────────────────────────────────────────────────────────────
+//  CONFIGURACIÓN DE PAYLOAD COMPLETO (PERSONALIZADO)
+// ─────────────────────────────────────────────────────────────
+
+void setTDMFullPayload(const uint8_t* payload, uint8_t len) {
+    if (len > 8) len = 8;
+    for (uint8_t i = 0; i < len; i++) {
+        g_tdm_custom_payload[i] = payload[i];
+    }
+    g_tdm_use_custom_payload = (len > 0);
+    Serial.printf("[TDM] Payload personalizado → %02X %02X %02X %02X %02X %02X %02X %02X\n",
+                 g_tdm_custom_payload[0], g_tdm_custom_payload[1], g_tdm_custom_payload[2], 
+                 g_tdm_custom_payload[3], g_tdm_custom_payload[4], g_tdm_custom_payload[5],
+                 g_tdm_custom_payload[6], g_tdm_custom_payload[7]);
+}
+
+void enableTDMCustomPayload(bool enable) {
+    g_tdm_use_custom_payload = enable;
+    Serial.printf("[TDM] Payload personalizado %s\n", enable ? "HABILITADO" : "DESHABILITADO");
+}
+
+void setTDMSecurityID(uint16_t id) {
+    // Validar rango CAN estándar
+    if (id > 0x7FF) {
+        Serial.printf("[TDM] ⚠ ID 0x%03X fuera de rango, limitado a 0x7FF\n", id);
+        id = 0x7FF;
+    }
+    g_tdm_id_security = id;
+    Serial.printf("[TDM] Security ID (llave válida) → 0x%03X\n", id);
+}
+
+void setTDMPresenceID(uint16_t id) {
+    // Validar rango CAN estándar
+    if (id > 0x7FF) {
+        Serial.printf("[TDM] ⚠ ID 0x%03X fuera de rango, limitado a 0x7FF\n", id);
+        id = 0x7FF;
+    }
+    g_tdm_id_presence = id;
+    Serial.printf("[TDM] Presence ID (módulo vivo) → 0x%03X\n", id);
+}
+
+void setTDMSecondaryID(uint16_t id) {
+    // Validar rango CAN estándar
+    if (id > 0x7FF) {
+        Serial.printf("[TDM] ⚠ ID 0x%03X fuera de rango, limitado a 0x7FF\n", id);
+        id = 0x7FF;
+    }
+    g_tdm_id_secondary = id;
+    Serial.printf("[TDM] Secondary ID (opcional) → 0x%03X\n", id);
+}
+
+uint16_t getTDMSecurityID() {
+    return g_tdm_id_security;
+}
+
+uint16_t getTDMPresenceID() {
+    return g_tdm_id_presence;
+}
+
+uint16_t getTDMSecondaryID() {
+    return g_tdm_id_secondary;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  ESTADÍSTICAS
+// ─────────────────────────────────────────────────────────────
+
+uint32_t getTDMTxCount() {
+    return tdmTxCount;
+}
+
+uint8_t getTDMCurrentRollingCounter() {
+    return g_rolling_counter;
+}
+
+uint8_t getTDMCurrentStatusByte() {
+    return g_tdm_status_byte;
+}
+
+uint32_t getTDMLastTxMs() {
+    return tdmLastTxMs;
+}
+
+uint32_t getTDMInterval() {
+    return tdmTxInterval;
+}
+
+bool isTDMTxEnabled() {
+    return tdmTxEnabled;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  NVS PERSISTENCE — Payload estándar sobrevive reboot/batería
+// ─────────────────────────────────────────────────────────────
+
+bool saveTDMConfigToNVS() {
+    Preferences prefs;
+    if (!prefs.begin("tdm_cfg", false)) {
+        Serial.println("[NVS] ❌ No se pudo abrir tdm_cfg");
+        return false;
+    }
+    prefs.putUChar("byte0", g_tdm_status_byte);
+    prefs.putBytes("keyid", (const void*)g_tdm_key_id, 4);
+    prefs.putUChar("vin5", g_tdm_vin_byte5);
+    prefs.putUChar("vin6", g_tdm_vin_byte6);
+    prefs.putULong("interval", tdmTxInterval);
+    prefs.putBool("valid", true);
+    prefs.end();
+    Serial.printf("[NVS] ✅ TDM Config guardada: B0=0x%02X Key=%02X%02X%02X%02X VIN=%02X%02X Int=%lums\n",
+                  g_tdm_status_byte, g_tdm_key_id[0], g_tdm_key_id[1],
+                  g_tdm_key_id[2], g_tdm_key_id[3], g_tdm_vin_byte5,
+                  g_tdm_vin_byte6, tdmTxInterval);
+    return true;
+}
+
+bool loadTDMConfigFromNVS() {
+    Preferences prefs;
+    if (!prefs.begin("tdm_cfg", true)) {
+        Serial.println("[NVS] ⚠ tdm_cfg no existe — usando defaults");
+        return false;
+    }
+    if (!prefs.getBool("valid", false)) {
+        prefs.end();
+        Serial.println("[NVS] ⚠ Config no válida — usando defaults");
+        return false;
+    }
+    g_tdm_status_byte = prefs.getUChar("byte0", 0x05);
+    uint8_t keyBuf[4];
+    if (prefs.getBytes("keyid", keyBuf, 4) == 4) {
+        for (int i = 0; i < 4; i++) g_tdm_key_id[i] = keyBuf[i];
+    }
+    g_tdm_vin_byte5 = prefs.getUChar("vin5", 0x10);
+    g_tdm_vin_byte6 = prefs.getUChar("vin6", 0x73);
+    tdmTxInterval = prefs.getULong("interval", 40);
+    prefs.end();
+    Serial.printf("[NVS] ✅ TDM Config cargada: B0=0x%02X Key=%02X%02X%02X%02X VIN=%02X%02X Int=%lums\n",
+                  g_tdm_status_byte, g_tdm_key_id[0], g_tdm_key_id[1],
+                  g_tdm_key_id[2], g_tdm_key_id[3], g_tdm_vin_byte5,
+                  g_tdm_vin_byte6, tdmTxInterval);
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  MUTEX API — Usado por UDS/Diagnóstico para pausar TDM
+// ─────────────────────────────────────────────────────────────
+
+SemaphoreHandle_t getTDMBusMutex() {
+    return xSwcanBusMutex;
+}
+
+bool tdmAcquireBus(uint32_t timeoutMs) {
+    if (!xSwcanBusMutex) return true;  // No mutex = no contención
+    bool ok = (xSemaphoreTake(xSwcanBusMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+    if (ok) {
+        Serial.println("[TDM] 🔒 Bus SWCAN bloqueado para diagnóstico");
+    }
+    return ok;
+}
+
+void tdmReleaseBus() {
+    if (!xSwcanBusMutex) return;
+    xSemaphoreGive(xSwcanBusMutex);
+    Serial.println("[TDM] 🔓 Bus SWCAN liberado — TDM reanudado");
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SAFE UDS REQUEST — TDM_Pause → Send → Wait → TDM_Resume
+// ─────────────────────────────────────────────────────────────
+
+bool safeSwcanSendAndReceive(SWCANDriver* swcan, uint32_t txId, uint32_t rxId,
+                              const uint8_t* txData, uint8_t txLen,
+                              uint8_t* rxData, uint8_t& rxLen, uint32_t timeoutMs) {
+    if (!swcan) return false;
+    
+    // 1. Pausar TDM adquiriendo mutex
+    if (!tdmAcquireBus(100)) {
+        Serial.println("[SAFE-UDS] ⚠ No se pudo pausar TDM — timeout");
+        return false;
+    }
+    
+    // 2. Drain stale frames
+    {
+        uint32_t drainId; uint8_t drainBuf[8]; uint8_t drainLen;
+        uint8_t drained = 0;
+        while (swcan->readMessage(drainId, drainBuf, drainLen) && drained < 20) drained++;
+    }
+    
+    // 3. Enviar frame
+    uint8_t frame[8] = {};
+    memcpy(frame, txData, min((uint8_t)8, txLen));
+    bool sent = swcan->sendMessage(txId, frame, 8);
+    
+    if (!sent) {
+        tdmReleaseBus();
+        Serial.printf("[SAFE-UDS] ❌ TX failed → 0x%03X\n", txId);
+        return false;
+    }
+    
+    Serial.printf("[SAFE-UDS] TX→0x%03X [", txId);
+    for (uint8_t i = 0; i < txLen; i++) Serial.printf("%s%02X", i ? " " : "", txData[i]);
+    Serial.printf("] wait RX←0x%03X (%lums)\n", rxId, timeoutMs);
+    
+    // 4. Esperar respuesta
+    uint32_t t0 = millis();
+    bool gotResp = false;
+    rxLen = 0;
+    
+    while (millis() - t0 < timeoutMs) {
+        uint32_t id; uint8_t buf[8]; uint8_t len;
+        if (swcan->readMessage(id, buf, len)) {
+            if (id == rxId && len >= 2) {
+                memcpy(rxData, buf, len);
+                rxLen = len;
+                gotResp = true;
+                break;
+            }
+        }
+        delayMicroseconds(500);
+    }
+    
+    // 5. Liberar bus (TDM reanuda)
+    tdmReleaseBus();
+    
+    if (gotResp) {
+        Serial.printf("[SAFE-UDS] ✓ RX←0x%03X [", rxId);
+        for (uint8_t i = 0; i < rxLen; i++) Serial.printf("%s%02X", i ? " " : "", rxData[i]);
+        Serial.printf("] (%lums)\n", millis() - t0);
+    } else {
+        Serial.printf("[SAFE-UDS] ❌ No response from 0x%03X (%lums)\n", rxId, millis() - t0);
+    }
+    
+    return gotResp;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  CLEAR DTC — Servicio 0x04 al BCM (multi-probe GMLAN)
+// ─────────────────────────────────────────────────────────────────
+
+bool clearBCM_DTCs(SWCANDriver* swcan) {
+    Serial.println("╔════════════════════════════════════════════════╗");
+    Serial.println("║  🧹 CLEAR DTCs — BCM Multi-Probe              ║");
+    Serial.println("╚════════════════════════════════════════════════╝");
+
+    // Multi-probe: intentar todas las direcciones BCM SWCAN conocidas
+    struct AddrPair { uint32_t tx; uint32_t rx; const char* label; };
+    static const AddrPair addrs[] = {
+        { 0x244, 0x644, "BCM-244" },
+        { 0x241, 0x641, "BCM-241" },
+        { 0x7E1, 0x7E9, "BCM-7E1" },
+    };
+
+    // IsoTP Single Frame: [PCI=0x01] [SID=0x04]
+    uint8_t txData[8] = { 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    for (const auto& a : addrs) {
+        Serial.printf("[DTC] Probando ClearDTC → %s...\n", a.label);
+        uint8_t rxData[8] = {};
+        uint8_t rxLen = 0;
+
+        bool ok = safeSwcanSendAndReceive(swcan, a.tx, a.rx, txData, 2, rxData, rxLen, 2000);
+
+        if (ok && rxLen >= 2) {
+            uint8_t pciLen = rxData[0] & 0x0F;
+            if (pciLen >= 1 && rxData[1] == 0x44) {
+                Serial.printf("[DTC] ✅ DTCs borrados exitosamente via %s\n", a.label);
+                return true;
+            } else if (rxData[1] == 0x7F && rxLen >= 4) {
+                Serial.printf("[DTC] ❌ NRC=0x%02X en %s\n", rxData[3], a.label);
+            }
+        } else {
+            Serial.printf("[DTC] ⚠ Sin respuesta de %s\n", a.label);
+        }
+    }
+
+    Serial.println("[DTC] ❌ ClearDTC falló en todas las direcciones BCM");
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  GMLAN MULTI-PROTOCOL ReadDID — Probes: 0x22 → 0x1A → 0xAA
+//  Probes addresses: 0x244/0x644 and 0x241/0x641
+// ─────────────────────────────────────────────────────────────
+
+// Helper: intenta abrir sesión diagnóstica (0x02 Programming PRIMERO — confirmado en log)
+bool openBCMSession(SWCANDriver* swcan, uint32_t txId, uint32_t rxId) {
+    // Programming (0x02) primero — CONFIRMADO que responde 0x50 en 0x244
+    static const uint8_t sessions[] = { 0x02, 0x03, 0x01 };
+    for (uint8_t s = 0; s < 3; s++) {
+        uint8_t tx[8] = { 0x02, 0x10, sessions[s], 0,0,0,0,0 };
+        uint8_t rx[8] = {}; uint8_t rl = 0;
+        bool ok = safeSwcanSendAndReceive(swcan, txId, rxId, tx, 3, rx, rl, 1500);
+        if (ok && rl >= 2 && rx[1] == 0x50) {
+            Serial.printf("[SESSION] ✅ Session 0x%02X abierta (0x%03X)\n", sessions[s], txId);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ReadDID Multi-Protocol: tries UDS 0x22, KWP2000 0x1A, GMLAN 0xAA
+// on both BCM addresses (0x244 and 0x241)
+bool safeReadDID(SWCANDriver* swcan, uint16_t did, uint8_t* respData, uint8_t& respLen) {
+    struct Probe {
+        uint8_t sid;        // Service ID
+        uint8_t posResp;    // Expected positive response SID
+        uint8_t pciLen;     // PCI length field value
+        bool twoByteDid;    // true=2byte DID, false=1byte (low byte only)
+        const char* name;
+    };
+    static const Probe probes[] = {
+        { 0x1A, 0x5A, 0x02, false, "KWP-0x1A"  },  // KWP2000 — CONFIRMADO que funciona
+        { 0x22, 0x62, 0x03, true,  "UDS-0x22"  },  // UDS ReadDataByIdentifier
+        { 0xAA, 0xEA, 0x03, true,  "GMLAN-0xAA"},  // GMLAN ReadDataByIdentifier
+    };
+    
+    struct Addr { uint32_t tx; uint32_t rx; const char* name; };
+    static const Addr addrs[] = {
+        { 0x244, 0x644, "BCM-244" },
+        { 0x241, 0x641, "BCM-241" },
+    };
+    
+    Serial.printf("[DID] 🔍 Multi-probe DID 0x%04X...\n", did);
+    
+    for (uint8_t a = 0; a < 2; a++) {
+        // Try opening session first (only once per address)
+        openBCMSession(swcan, addrs[a].tx, addrs[a].rx);
+        
+        for (uint8_t p = 0; p < 3; p++) {
+            uint8_t txData[8] = {};
+            uint8_t txLen;
+            
+            if (probes[p].twoByteDid) {
+                txData[0] = probes[p].pciLen;
+                txData[1] = probes[p].sid;
+                txData[2] = (uint8_t)(did >> 8);
+                txData[3] = (uint8_t)(did & 0xFF);
+                txLen = 4;
+            } else {
+                txData[0] = probes[p].pciLen;
+                txData[1] = probes[p].sid;
+                txData[2] = (uint8_t)(did & 0xFF); // Single byte DID
+                txLen = 3;
+            }
+            
+            uint8_t rxBuf[8] = {}; uint8_t rxLen = 0;
+            Serial.printf("[DID]   → %s @ %s [", probes[p].name, addrs[a].name);
+            for (uint8_t i = 0; i < txLen; i++) Serial.printf("%s%02X", i?" ":"", txData[i]);
+            Serial.println("]");
+            
+            bool ok = safeSwcanSendAndReceive(swcan, addrs[a].tx, addrs[a].rx, 
+                                               txData, txLen, rxBuf, rxLen, 1500);
+            
+            if (ok && rxLen >= 2) {
+                if (rxBuf[1] == probes[p].posResp) {
+                    memcpy(respData, rxBuf, rxLen);
+                    respLen = rxLen;
+                    uint8_t pciLen = rxBuf[0] & 0x0F;
+                    Serial.printf("[DID] ✅ %s @ %s → DID 0x%04X = ", 
+                                  probes[p].name, addrs[a].name, did);
+                    uint8_t dataStart = probes[p].twoByteDid ? 4 : 3;
+                    for (uint8_t i = dataStart; i < 1 + pciLen; i++) 
+                        Serial.printf("%02X ", rxBuf[i]);
+                    Serial.println();
+                    return true;
+                } else if (rxBuf[1] == 0x7F && rxLen >= 4) {
+                    Serial.printf("[DID]   ✗ %s NRC=0x%02X\n", probes[p].name, rxBuf[3]);
+                }
+            } else {
+                Serial.printf("[DID]   ✗ %s no response\n", probes[p].name);
+            }
+        }
+    }
+    
+    Serial.printf("[DID] ❌ DID 0x%04X — todos los protocolos fallaron\n", did);
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  LECTURA VIN MULTI-PROTOCOL — UDS 0x22 + KWP 0x1A + GMLAN 0xAA
+//  Probes: 0x244/0x644 and 0x241/0x641 (multi-frame IsoTP)
+// ─────────────────────────────────────────────────────────────
+
+bool safeReadVIN(SWCANDriver* swcan, char* vinOut, uint8_t maxLen) {
+    if (!swcan || !vinOut || maxLen < 18) return false;
+    memset(vinOut, 0, maxLen);
+
+    struct VINProbe {
+        uint32_t txId, rxId;
+        uint8_t txData[8];
+        uint8_t txLen;
+        uint8_t posResp;    // Expected positive response SID
+        uint8_t dataOffset; // Where VIN data starts in positive response
+        const char* name;
+    };
+    
+    static const VINProbe probes[] = {
+        // UDS ReadDID 0xF190 on 0x244
+        { 0x244, 0x644, {0x03, 0x22, 0xF1, 0x90, 0,0,0,0}, 4, 0x62, 5, "UDS-244" },
+        // KWP 0x1A DID 0x90 on 0x244
+        { 0x244, 0x644, {0x02, 0x1A, 0x90, 0,0,0,0,0},     3, 0x5A, 3, "KWP-244" },
+        // GMLAN 0xAA DID 0x0090 on 0x244
+        { 0x244, 0x644, {0x03, 0xAA, 0x00, 0x90, 0,0,0,0}, 4, 0xEA, 5, "GMLAN-244" },
+        // UDS ReadDID 0xF190 on 0x241
+        { 0x241, 0x641, {0x03, 0x22, 0xF1, 0x90, 0,0,0,0}, 4, 0x62, 5, "UDS-241" },
+        // KWP 0x1A DID 0x90 on 0x241
+        { 0x241, 0x641, {0x02, 0x1A, 0x90, 0,0,0,0,0},     3, 0x5A, 3, "KWP-241" },
+        // GMLAN 0xAA DID 0x0090 on 0x241
+        { 0x241, 0x641, {0x03, 0xAA, 0x00, 0x90, 0,0,0,0}, 4, 0xEA, 5, "GMLAN-241" },
+    };
+    
+    for (uint8_t p = 0; p < 6; p++) {
+        Serial.printf("[VIN] 🔍 Probe %s...\n", probes[p].name);
+        
+        if (!tdmAcquireBus(200)) {
+            Serial.println("[VIN] ⚠ No se pudo pausar TDM");
+            continue;
+        }
+        
+        // Try session first
+        { 
+            uint8_t sessTx[8] = { 0x02, 0x10, 0x03, 0,0,0,0,0 };
+            uint8_t sessRx[8] = {}; uint8_t sl = 0;
+            // Drain stale
+            { uint32_t id; uint8_t buf[8]; uint8_t len; uint8_t n=0;
+              while (swcan->readMessage(id, buf, len) && n < 30) n++; }
+            // Send session control (fire and forget if it fails)
+            uint8_t sf[8] = {};
+            memcpy(sf, sessTx, 8);
+            swcan->sendMessage(probes[p].txId, sf, 8);
+            delay(50);
+            // Drain session response
+            { uint32_t id; uint8_t buf[8]; uint8_t len; uint8_t n=0;
+              while (swcan->readMessage(id, buf, len) && n < 30) n++; }
+        }
+        
+        // Send VIN request
+        uint8_t frame[8] = {};
+        memcpy(frame, probes[p].txData, 8);
+        bool sent = swcan->sendMessage(probes[p].txId, frame, 8);
+        if (!sent) {
+            tdmReleaseBus();
+            Serial.printf("[VIN]   ✗ %s TX failed\n", probes[p].name);
+            continue;
+        }
+        Serial.printf("[VIN]   TX→0x%03X [", probes[p].txId);
+        for (uint8_t i = 0; i < probes[p].txLen; i++) Serial.printf("%s%02X", i?" ":"", probes[p].txData[i]);
+        Serial.println("]");
+
+        uint8_t vinBuf[32] = {};
+        uint16_t totalLen = 0;
+        uint16_t received = 0;
+        bool gotFF = false;
+        bool gotVIN = false;
+        uint32_t t0 = millis();
+        uint32_t rxId = probes[p].rxId;
+        uint8_t posResp = probes[p].posResp;
+        uint8_t dataOff = probes[p].dataOffset;
+
+        while (millis() - t0 < 2000) {
+            uint32_t id; uint8_t buf[8]; uint8_t len;
+            if (swcan->readMessage(id, buf, len)) {
+                if (id == rxId && len >= 2) {
+                    uint8_t pciType = (buf[0] >> 4) & 0x0F;
+
+                    // Single Frame
+                    if (pciType == 0x00) {
+                        if (buf[1] == posResp) {
+                            uint8_t pciLen = buf[0] & 0x0F;
+                            uint8_t dataLen = pciLen - (dataOff - 1);
+                            for (uint8_t i = 0; i < dataLen && i < maxLen - 1; i++)
+                                vinOut[i] = (char)buf[dataOff + i];
+                            tdmReleaseBus();
+                            Serial.printf("[VIN] ✅ %s VIN (SF): %s\n", probes[p].name, vinOut);
+                            return true;
+                        }
+                        if (buf[1] == 0x7F) {
+                            Serial.printf("[VIN]   ✗ %s NRC=0x%02X\n", probes[p].name, 
+                                         (len >= 4) ? buf[3] : 0xFF);
+                            break; // Try next probe
+                        }
+                    }
+
+                    // First Frame (multi-frame VIN)
+                    if (pciType == 0x01) {
+                        totalLen = ((uint16_t)(buf[0] & 0x0F) << 8) | buf[1];
+                        if (buf[2] == posResp) {
+                            // Data starts at dataOff in FF (shifted by 2 for PCI)
+                            for (uint8_t i = dataOff; i < 8 && received < totalLen - (dataOff - 2); i++)
+                                vinBuf[received++] = buf[i];
+                            gotFF = true;
+                            uint8_t fc[8] = { 0x30, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00 };
+                            swcan->sendMessage(probes[p].txId, fc, 8);
+                            Serial.printf("[VIN]   %s FF: totalLen=%u, got %u → FC sent\n", 
+                                         probes[p].name, totalLen, received);
+                        }
+                    }
+
+                    // Consecutive Frame
+                    if (pciType == 0x02 && gotFF) {
+                        uint16_t vinLen = totalLen - (dataOff - 2);
+                        for (uint8_t i = 1; i < 8 && received < vinLen; i++)
+                            vinBuf[received++] = buf[i];
+                        if (received >= vinLen) {
+                            for (uint8_t i = 0; i < vinLen && i < maxLen - 1; i++)
+                                vinOut[i] = (char)vinBuf[i];
+                            vinOut[vinLen < maxLen ? vinLen : maxLen - 1] = '\0';
+                            tdmReleaseBus();
+                            Serial.printf("[VIN] ✅ %s VIN: %s\n", probes[p].name, vinOut);
+                            return true;
+                        }
+                    }
+                }
+            }
+            delayMicroseconds(500);
+        }
+
+        tdmReleaseBus();
+        if (!gotFF) {
+            Serial.printf("[VIN]   ✗ %s timeout\n", probes[p].name);
+        }
+    }
+
+    Serial.println("[VIN] ❌ Todos los protocolos/direcciones fallaron para VIN");
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  ECU RESET — Servicio 0x11 0x01 al BCM (multi-probe GMLAN)
+// ─────────────────────────────────────────────────────────────
+
+bool resetBCMNetwork(SWCANDriver* swcan) {
+    // Multi-probe: intentar todas las direcciones BCM SWCAN conocidas
+    struct AddrPair { uint32_t tx; uint32_t rx; const char* label; };
+    static const AddrPair addrs[] = {
+        { 0x244, 0x644, "BCM-244" },
+        { 0x241, 0x641, "BCM-241" },
+        { 0x7E1, 0x7E9, "BCM-7E1" },
+    };
+
+    for (const auto& a : addrs) {
+        Serial.printf("[BCM-RST] 🔄 ECU Reset (0x11 0x01) → %s\n", a.label);
+        uint8_t txData[8] = { 0x02, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        uint8_t rxData[8] = {};
+        uint8_t rxLen = 0;
+
+        bool ok = safeSwcanSendAndReceive(swcan, a.tx, a.rx, txData, 3, rxData, rxLen, 3000);
+
+        if (ok && rxLen >= 2) {
+            if (rxData[1] == 0x51) {
+                Serial.printf("[BCM-RST] ✅ ECU Reset aceptado via %s\n", a.label);
+                return true;
+            } else if (rxData[1] == 0x7F && rxLen >= 4) {
+                Serial.printf("[BCM-RST] ❌ NRC=0x%02X en %s\n", rxData[3], a.label);
+            }
+        } else {
+            Serial.printf("[BCM-RST] ⚠ Sin respuesta de %s\n", a.label);
+        }
+    }
+    Serial.println("[BCM-RST] ❌ ECU Reset falló en todas las direcciones");
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  AUTO-CLEAR DTC — Enviar ClearDTC automáticamente al detectar
+//  actividad en el bus (ignition ON). Se ejecuta UNA sola vez.
+// ─────────────────────────────────────────────────────────────
+
+void autoClearDTCOnIgnition(SWCANDriver* swcan) {
+    if (g_autoClearDTCDone) return;
+    if (millis() < g_autoClearDTCDelayMs) return; // Esperar estabilización
+    
+    g_autoClearDTCDone = true;
+    Serial.println("[AUTO-DTC] 🧹 Ignition detectada — enviando ClearDTC al BCM...");
+    
+    // Usa clearBCM_DTCs() que ya implementa multi-probe
+    if (clearBCM_DTCs(swcan)) {
+        Serial.println("[AUTO-DTC] ✅ DTCs borrados exitosamente");
+    } else {
+        Serial.println("[AUTO-DTC] ⚠ ClearDTC sin respuesta — no crítico");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  ECM DID 0xB0 — Verificar VTD Status en ECM via CAN HS
+//  Usa canDriver directamente (MCP2515, 500kbps)
+// ─────────────────────────────────────────────────────────────
+
+// Forward: esta función necesita acceso al IsoTP/UDS de CAN HS
+// Se implementa como wrapper que se llama desde main.cpp
+extern bool readECM_DID_B0(uint8_t& vtdValue);

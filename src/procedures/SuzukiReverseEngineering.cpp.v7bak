@@ -1,0 +1,1568 @@
+/*
+ * SuzukiReverseEngineering.cpp — Motor de análisis inteligente v7.0
+ * ThuleTech HackTools — Professional CAN Reverse Engineering
+ */
+
+#include "SuzukiReverseEngineering.h"
+#include <ArduinoJson.h>
+#include <cmath>
+
+// ═══════════════════════════════════════════════════════════════════════
+//  CONSTRUCTOR Y SETUP CON PSRAM
+// ═══════════════════════════════════════════════════════════════════════
+
+SuzukiReverseEngineering::SuzukiReverseEngineering(SWCANDriver* swcan, SWCANDiagEngine* diag)
+    : swcan_(swcan), diag_(diag), 
+      captureActive_(false), capturePaused_(false), captureMode_(CAPTURE_OFF),
+      captureCount_(0), captureCapacity_(0), captureDurationMs_(600000),
+      realTimeAnalysisEnabled_(true), lastAnalysisMs_(0), lastAnalyzedIdx_(0),  // ✅ ACTIVADO POR DEFECTO
+      patternCount_(0), correlationCount_(0), idStatsCount_(0), learnedSeqCount_(0),
+      didScanActive_(false), didResultCount_(0) {
+    
+    memset(&securityState_, 0, sizeof(securityState_));
+    
+    // Allocar buffers en PSRAM si está disponible
+    allocateCaptureBuffer();
+}
+
+SuzukiReverseEngineering::~SuzukiReverseEngineering() {
+    deallocateCaptureBuffer();
+}
+
+void SuzukiReverseEngineering::allocateCaptureBuffer() {
+    // Intentar allocar en PSRAM para grandes buffers
+    #ifdef CONFIG_SPIRAM
+        capturedFrames_ = (RevEngFrame*)ps_malloc(MAX_CAPTURE_FRAMES * sizeof(RevEngFrame));
+        detectedPatterns_ = (DetectedPattern*)ps_malloc(MAX_PATTERNS_DETECTED * sizeof(DetectedPattern));
+        correlations_ = (RequestResponsePair*)ps_malloc(MAX_CORRELATIONS * sizeof(RequestResponsePair));
+        idStats_ = (IDStatistics*)ps_malloc(MAX_UNIQUE_IDS * sizeof(IDStatistics));
+        learnedSequences_ = (LearnedSequence*)ps_malloc(MAX_SEQUENCES_LEARNED * sizeof(LearnedSequence));
+        didResults_ = (DIDResult*)ps_malloc(MAX_DID_RESULTS * sizeof(DIDResult));
+    #else
+        // Fallback a heap normal (menor capacidad)
+        capturedFrames_ = (RevEngFrame*)malloc(MAX_CAPTURE_FRAMES * sizeof(RevEngFrame));
+        detectedPatterns_ = (DetectedPattern*)malloc(MAX_PATTERNS_DETECTED * sizeof(DetectedPattern));
+        correlations_ = (RequestResponsePair*)malloc(MAX_CORRELATIONS * sizeof(RequestResponsePair));
+        idStats_ = (IDStatistics*)malloc(MAX_UNIQUE_IDS * sizeof(IDStatistics));
+        learnedSequences_ = (LearnedSequence*)malloc(MAX_SEQUENCES_LEARNED * sizeof(LearnedSequence));
+        didResults_ = (DIDResult*)malloc(MAX_DID_RESULTS * sizeof(DIDResult));
+    #endif
+    
+    if (capturedFrames_) {
+        captureCapacity_ = MAX_CAPTURE_FRAMES;
+        memset(capturedFrames_, 0, MAX_CAPTURE_FRAMES * sizeof(RevEngFrame));
+    } else {
+        captureCapacity_ = 0;
+        Serial.println("[REVENG] ⚠️  PSRAM allocation failed!");
+    }
+    
+    if (detectedPatterns_) memset(detectedPatterns_, 0, MAX_PATTERNS_DETECTED * sizeof(DetectedPattern));
+    if (correlations_) memset(correlations_, 0, MAX_CORRELATIONS * sizeof(RequestResponsePair));
+    if (idStats_) memset(idStats_, 0, MAX_UNIQUE_IDS * sizeof(IDStatistics));
+    if (learnedSequences_) memset(learnedSequences_, 0, MAX_SEQUENCES_LEARNED * sizeof(LearnedSequence));
+    if (didResults_) memset(didResults_, 0, MAX_DID_RESULTS * sizeof(DIDResult));
+}
+
+void SuzukiReverseEngineering::deallocateCaptureBuffer() {
+    if (capturedFrames_) free(capturedFrames_);
+    if (detectedPatterns_) free(detectedPatterns_);
+    if (correlations_) free(correlations_);
+    if (idStats_) free(idStats_);
+    if (learnedSequences_) free(learnedSequences_);
+    if (didResults_) free(didResults_);
+}
+
+void SuzukiReverseEngineering::begin() {
+    Serial.println("[REVENG] ═══════════════════════════════════════");
+    Serial.println("[REVENG]  v7.0 INTELLIGENT ANALYSIS ENGINE");
+    Serial.println("[REVENG] ═══════════════════════════════════════");
+    Serial.println("[REVENG] 🧠 Capacidades:");
+    Serial.printf("[REVENG]   📊 Buffer: %u frames (%.1f MB)\n", 
+                  captureCapacity_, (captureCapacity_ * sizeof(RevEngFrame)) / 1024.0 / 1024.0);
+    Serial.println("[REVENG]   🔍 Detección automática de patrones");
+    Serial.println("[REVENG]   ⚡ Generación de funciones");
+    Serial.println("[REVENG]   📈 Análisis estadístico");
+    Serial.println("[REVENG]   🧪 Aprendizaje automático");
+    Serial.println("[REVENG] ═══════════════════════════════════════");
+}
+
+void SuzukiReverseEngineering::update() {
+    // DID scanner progresivo (NO BLOQUEANTE)
+    if (didScanActive_) {
+        uint32_t now = millis();
+        if (now - lastDIDScanMs_ >= 200) {  // 200ms entre DIDs
+            // Procesar un DID por update
+            if (didScanCurrent_ <= didScanEnd_ && didResultCount_ < MAX_DID_RESULTS) {
+                DIDResult result;
+                if (readDID(didScanCurrent_, result, didScanUseCANHS_)) {
+                    if (result.success) {
+                        didResults_[didResultCount_++] = result;
+                        Serial.printf("[REVENG] ✅ DID 0x%04X found\n", didScanCurrent_);
+                    }
+                }
+                didScanCurrent_++;
+                lastDIDScanMs_ = now;
+                
+                // Tester present cada 10 DIDs
+                if (didScanCurrent_ % 10 == 0) {
+                    sendTesterPresent(didScanUseCANHS_);
+                }
+            } else {
+                didScanActive_ = false;
+                Serial.printf("[REVENG] 🏁 DID scan complete: %u DIDs found\n", didResultCount_);
+            }
+            feedWatchdog();
+        }
+    }
+    
+    // Análisis en tiempo real
+    if (captureActive_ && !capturePaused_ && realTimeAnalysisEnabled_) {
+        uint32_t now = millis();
+        if (now - lastAnalysisMs_ >= ANALYSIS_INTERVAL_MS) {
+            // Analizar frames nuevos desde último análisis
+            if (lastAnalyzedIdx_ < captureCount_) {
+                uint16_t end_idx = (captureCount_ < lastAnalyzedIdx_ + CAPTURE_CHUNK_SIZE) 
+                                   ? captureCount_ : lastAnalyzedIdx_ + CAPTURE_CHUNK_SIZE;
+                analyzeChunk(lastAnalyzedIdx_, end_idx);
+                lastAnalyzedIdx_ = end_idx;
+            }
+            lastAnalysisMs_ = now;
+            feedWatchdog();
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  CAPTURA Y ANÁLISIS
+// ═══════════════════════════════════════════════════════════════════════
+
+void SuzukiReverseEngineering::startCapture(CaptureMode mode, uint32_t duration_sec) {
+    if (!capturedFrames_) {
+        Serial.println("[REVENG] ❌ Buffer not allocated!");
+        return;
+    }
+    
+    captureActive_ = true;
+    capturePaused_ = false;
+    captureMode_ = mode;
+    captureCount_ = 0;
+    captureStartMs_ = millis();
+    captureDurationMs_ = duration_sec * 1000;
+    
+    // Reset análisis
+    lastAnalyzedIdx_ = 0;
+    patternCount_ = 0;
+    correlationCount_ = 0;
+    idStatsCount_ = 0;
+    
+    const char* modeStr[] = {"OFF", "SWCAN", "CANHS", "BOTH", "UDS", "INTELLIGENT"};
+    Serial.printf("[REVENG] 🎬 Captura iniciada — Modo: %s, Duración: %us\n", 
+                  modeStr[mode], duration_sec);
+}
+
+void SuzukiReverseEngineering::stopCapture() {
+    if (!captureActive_) return;
+    
+    captureActive_ = false;
+    uint32_t duration = millis() - captureStartMs_;
+    
+    Serial.printf("[REVENG] ⏹️  Captura detenida — %u frames en %lu ms\n", 
+                  captureCount_, duration);
+    
+    // Análisis final completo
+    if (captureCount_ > 0) {
+        Serial.println("[REVENG] 🔍 Analizando captura completa...");
+        analyzeNow();
+        Serial.printf("[REVENG] ✅ Análisis: %u patrones, %u correlaciones, %u IDs únicos\n",
+                      patternCount_, correlationCount_, idStatsCount_);
+    }
+}
+
+void SuzukiReverseEngineering::pauseCapture() {
+    if (captureActive_) {
+        capturePaused_ = true;
+        Serial.println("[REVENG] ⏸️  Captura pausada");
+    }
+}
+
+void SuzukiReverseEngineering::resumeCapture() {
+    if (captureActive_ && capturePaused_) {
+        capturePaused_ = false;
+        Serial.println("[REVENG] ▶️  Captura reanudada");
+    }
+}
+
+float SuzukiReverseEngineering::getCaptureProgress() const {
+    if (!captureActive_ || captureDurationMs_ == 0) return 0.0;
+    uint32_t elapsed = millis() - captureStartMs_;
+    return (float)elapsed / (float)captureDurationMs_;
+}
+
+void SuzukiReverseEngineering::onSWCANFrame(uint32_t id, const uint8_t* data, uint8_t dlc) {
+    if (!captureActive_ || capturePaused_) return;
+    if (captureMode_ == CAPTURE_CANHS_ONLY) return;
+    if (captureCount_ >= captureCapacity_) return;
+
+    RevEngFrame& frame = capturedFrames_[captureCount_];
+    frame.timestamp_ms = millis() - captureStartMs_;
+    frame.id = id;
+    frame.dlc = dlc;
+    memcpy(frame.data, data, dlc);
+    frame.is_swcan = true;
+    
+    // Inicializar campos extendidos
+    frame.category = CAT_UNKNOWN;
+    frame.is_uds = false;
+    frame.is_positive_response = false;
+    frame.nrc_code = 0;
+    frame.correlated_idx = -1;
+    frame.response_time_ms = 0;
+    frame.repeat_count = 0;
+    frame.entropy = 0.0;
+    frame.pattern_id = 0;
+    memset(frame.notes, 0, sizeof(frame.notes));
+
+    // Clasificación automática
+    if (captureMode_ == CAPTURE_INTELLIGENT) {
+        classifyFrame(frame);
+        frame.entropy = calculateEntropy(frame.data, frame.dlc);
+    } else {
+        // Clasificación básica UDS
+        if (isUDSFrame(id, data, dlc)) {
+            frame.is_uds = true;
+            decodeUDSFrame(frame);
+        }
+    }
+
+    if (captureMode_ == CAPTURE_UDS_ONLY && !frame.is_uds) {
+        return;
+    }
+
+    captureCount_++;
+}
+
+void SuzukiReverseEngineering::onCANHSFrame(uint32_t id, const uint8_t* data, uint8_t dlc) {
+    if (!captureActive_ || capturePaused_) return;
+    if (captureMode_ == CAPTURE_SWCAN_ONLY) return;
+    if (captureCount_ >= captureCapacity_) return;
+
+    RevEngFrame& frame = capturedFrames_[captureCount_];
+    frame.timestamp_ms = millis() - captureStartMs_;
+    frame.id = id;
+    frame.dlc = dlc;
+    memcpy(frame.data, data, dlc);
+    frame.is_swcan = false;
+    
+    // Inicializar campos extendidos
+    frame.category = CAT_UNKNOWN;
+    frame.is_uds = false;
+    frame.is_positive_response = false;
+    frame.nrc_code = 0;
+    frame.correlated_idx = -1;
+    frame.response_time_ms = 0;
+    frame.repeat_count = 0;
+    frame.entropy = 0.0;
+    frame.pattern_id = 0;
+    memset(frame.notes, 0, sizeof(frame.notes));
+
+    // Clasificación automática
+    if (captureMode_ == CAPTURE_INTELLIGENT) {
+        classifyFrame(frame);
+        frame.entropy = calculateEntropy(frame.data, frame.dlc);
+    } else {
+        if (isUDSFrame(id, data, dlc)) {
+            frame.is_uds = true;
+            decodeUDSFrame(frame);
+        }
+    }
+
+    if (captureMode_ == CAPTURE_UDS_ONLY && !frame.is_uds) {
+        return;
+    }
+
+    captureCount_++;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  MOTOR DE ANÁLISIS AUTOMÁTICO
+// ═══════════════════════════════════════════════════════════════════════
+
+void SuzukiReverseEngineering::analyzeNow() {
+    if (captureCount_ == 0) return;
+    
+    Serial.println("[REVENG] 🔬 Iniciando análisis completo...");
+    uint32_t start = millis();
+    
+    // 1. Categorizar todos los frames
+    categorizeFrames();
+    
+    // 2. Detectar correlaciones request→response
+    detectRequestResponsePairs();
+    
+    // 3. Detectar frames periódicos
+    detectPeriodicFrames();
+    
+    // 4. Calcular estadísticas por ID
+    calculateIDStatistics();
+    
+    // 5. Detectar patrones complejos
+    detectPatterns(MIN_PATTERN_CONFIDENCE);
+    
+    uint32_t elapsed = millis() - start;
+    Serial.printf("[REVENG] ✅ Análisis completo en %lu ms\n", elapsed);
+}
+
+void SuzukiReverseEngineering::enableRealTimeAnalysis(bool enable) {
+    realTimeAnalysisEnabled_ = enable;
+    Serial.printf("[REVENG] Análisis en tiempo real: %s\n", enable ? "ON" : "OFF");
+}
+
+void SuzukiReverseEngineering::categorizeFrames() {
+    for (uint16_t i = 0; i < captureCount_; i++) {
+        classifyFrame(capturedFrames_[i]);
+    }
+}
+
+void SuzukiReverseEngineering::classifyFrame(RevEngFrame& frame) {
+    // Detectar TDM
+    if (detectTDMPattern(frame)) {
+        if (frame.id == 0x641) frame.category = CAT_TDM_KEYFOB;
+        else if (frame.id == 0x621) frame.category = CAT_TDM_PRESENCE;
+        snprintf(frame.notes, sizeof(frame.notes), "TDM pattern detected");
+        return;
+    }
+    
+    // Detectar UDS
+    if (isUDSFrame(frame.id, frame.data, frame.dlc)) {
+        frame.is_uds = true;
+        decodeUDSFrame(frame);
+        
+        // Clasificar tipo UDS
+        uint8_t sid = frame.uds_service;
+        if (sid == 0x7F) {
+            frame.category = CAT_UDS_NEGATIVE_RESPONSE;
+            frame.nrc_code = frame.uds_subfunction;
+        } else if (sid >= 0x40) {
+            frame.category = CAT_UDS_RESPONSE;
+            frame.is_positive_response = true;
+        } else {
+            frame.category = CAT_UDS_REQUEST;
+        }
+        
+        // Sub-clasificación por servicio
+        uint8_t base_sid = (sid >= 0x40) ? (sid - 0x40) : sid;
+        switch (base_sid) {
+            case 0x27:
+                frame.category = (frame.uds_subfunction & 1) ? CAT_SECURITY_SEED : CAT_SECURITY_KEY;
+                break;
+            case 0x10:
+                frame.category = CAT_SESSION_CONTROL;
+                break;
+            case 0x23:
+            case 0x3D:
+                frame.category = CAT_MEMORY_OPERATION;
+                break;
+            case 0x14:
+            case 0x19:
+            case 0x85:
+                frame.category = CAT_DTC_OPERATION;
+                break;
+        }
+        return;
+    }
+    
+    // Detectar datos cifrados (alta entropía)
+    if (frame.entropy > ENTROPY_THRESHOLD) {
+        frame.category = CAT_ENCRYPTED_DATA;
+        snprintf(frame.notes, sizeof(frame.notes), "High entropy %.2f", frame.entropy);
+        return;
+    }
+    
+    frame.category = CAT_UNKNOWN;
+}
+
+uint8_t SuzukiReverseEngineering::detectRequestResponsePairs() {
+    if (!correlations_) return 0;
+    
+    correlationCount_ = 0;
+    
+    for (uint16_t i = 0; i < captureCount_ && correlationCount_ < MAX_CORRELATIONS; i++) {
+        RevEngFrame& req = capturedFrames_[i];
+        
+        // Solo buscar correlaciones en requests UDS
+        if (req.category != CAT_UDS_REQUEST) continue;
+        
+        // Buscar respuesta en los siguientes frames (max 100ms)
+        for (uint16_t j = i + 1; j < captureCount_ && j < i + 50; j++) {
+            RevEngFrame& resp = capturedFrames_[j];
+            
+            if (resp.timestamp_ms - req.timestamp_ms > 100) break;
+            
+            // Match: mismo servicio + response flag
+            if (resp.uds_service == (req.uds_service + 0x40) ||
+                resp.category == CAT_UDS_NEGATIVE_RESPONSE) {
+                
+                // Guardar correlación
+                RequestResponsePair& pair = correlations_[correlationCount_++];
+                pair.request_idx = i;
+                pair.response_idx = j;
+                pair.response_time_ms = resp.timestamp_ms - req.timestamp_ms;
+                pair.is_positive = (resp.category != CAT_UDS_NEGATIVE_RESPONSE);
+                pair.service = req.uds_service;
+                pair.nrc = resp.nrc_code;
+                pair.confidence = 0.95;
+                
+                // Actualizar frames con correlación
+                req.correlated_idx = j;
+                resp.correlated_idx = i;
+                req.response_time_ms = pair.response_time_ms;
+                resp.response_time_ms = pair.response_time_ms;
+                
+                break;
+            }
+        }
+    }
+    
+    return correlationCount_;
+}
+
+uint8_t SuzukiReverseEngineering::detectPeriodicFrames() {
+    // TODO: Implementar FFT o análisis de periodicidad
+    // Por ahora, solo marcamos frames que aparecen regularmente
+    return 0;
+}
+
+uint8_t SuzukiReverseEngineering::detectPatterns(float min_confidence) {
+    if (!detectedPatterns_) return 0;
+    
+    patternCount_ = 0;
+    
+    // Detectar secuencias Key Learning
+    for (uint16_t i = 0; i < captureCount_ && patternCount_ < MAX_PATTERNS_DETECTED; i++) {
+        if (detectKeyLearningPattern(i)) {
+            // Patrón encontrado, buscar siguiente
+        }
+    }
+    
+    return patternCount_;
+}
+
+void SuzukiReverseEngineering::calculateIDStatistics() {
+    if (!idStats_) return;
+    
+    idStatsCount_ = 0;
+    
+    // Recorrer todos los frames y agrupar por ID
+    for (uint16_t i = 0; i < captureCount_; i++) {
+        uint32_t id = capturedFrames_[i].id;
+        
+        // Buscar ID existente
+        int8_t idx = -1;
+        for (uint8_t j = 0; j < idStatsCount_; j++) {
+            if (idStats_[j].can_id == id) {
+                idx = j;
+                break;
+            }
+        }
+        
+        // Si no existe y hay espacio, crear
+        if (idx == -1 && idStatsCount_ < MAX_UNIQUE_IDS) {
+            idx = idStatsCount_++;
+            idStats_[idx].can_id = id;
+            idStats_[idx].frame_count = 0;
+            idStats_[idx].first_seen_ms = capturedFrames_[i].timestamp_ms;
+            idStats_[idx].unique_payloads = 0;
+            idStats_[idx].avg_entropy = 0.0;
+            memset(idStats_[idx].constant_bytes, 0, 8);
+        }
+        
+        if (idx >= 0) {
+            idStats_[idx].frame_count++;
+            idStats_[idx].last_seen_ms = capturedFrames_[i].timestamp_ms;
+            idStats_[idx].avg_entropy += capturedFrames_[i].entropy;
+        }
+    }
+    
+    // Calcular promedios
+    for (uint8_t i = 0; i < idStatsCount_; i++) {
+        if (idStats_[i].frame_count > 0) {
+            idStats_[i].avg_entropy /= idStats_[i].frame_count;
+        }
+    }
+}
+
+float SuzukiReverseEngineering::calculateEntropy(const uint8_t* data, uint8_t length) {
+    if (length == 0) return 0.0;
+    
+    // Frecuencia de cada byte value
+    uint16_t freq[256] = {0};
+    for (uint8_t i = 0; i < length; i++) {
+        freq[data[i]]++;
+    }
+    
+    // Shannon entropy
+    float entropy = 0.0;
+    for (uint16_t i = 0; i < 256; i++) {
+        if (freq[i] > 0) {
+            float p = (float)freq[i] / (float)length;
+            entropy -= p * log2f(p);
+        }
+    }
+    
+    return entropy;
+}
+
+bool SuzukiReverseEngineering::detectTDMPattern(const RevEngFrame& frame) {
+    // TDM Key Fob: 0x641 con pattern específico
+    if (frame.id == 0x641 && frame.dlc == 8) {
+        // Pattern: 01 BD DF DB ...
+        if (frame.data[0] == 0x01 && 
+            frame.data[1] == 0xBD &&
+            frame.data[2] == 0xDF &&
+            frame.data[3] == 0xDB) {
+            return true;
+        }
+    }
+    
+    // TDM Presence: 0x621 con pattern específico
+    if (frame.id == 0x621 && frame.dlc >= 4) {
+        if (frame.data[0] == 0x01 && 
+            frame.data[1] == 0xBD &&
+            frame.data[2] == 0xDF &&
+            frame.data[3] == 0xDB) {
+            return true;
+        }
+    }
+    
+    return false;
+}
+
+bool SuzukiReverseEngineering::detectKeyLearningPattern(uint16_t start_idx) {
+    // Buscar secuencia típica de Key Learning:
+    // 1. Extended Session (10 03)
+    // 2. Security Access Seed (27 01)
+    // 3. Security Access Key (27 02)
+    // 4. TDM frames (0x641)
+    
+    if (start_idx + 4 >= captureCount_) return false;
+    
+    bool has_session = false;
+    bool has_seed = false;
+    bool has_key = false;
+    bool has_tdm = false;
+    
+    // Buscar en ventana de 50 frames
+    for (uint16_t i = start_idx; i < start_idx + 50 && i < captureCount_; i++) {
+        RevEngFrame& f = capturedFrames_[i];
+        
+        if (f.uds_service == 0x10 && f.uds_subfunction == 0x03) has_session = true;
+        if (f.uds_service == 0x27 && f.uds_subfunction == 0x01) has_seed = true;
+        if (f.uds_service == 0x27 && f.uds_subfunction == 0x02) has_key = true;
+        if (f.id == 0x641) has_tdm = true;
+    }
+    
+    if (has_session && has_seed && has_key && has_tdm) {
+        // Patrón Key Learning detectado
+        if (patternCount_ < MAX_PATTERNS_DETECTED && detectedPatterns_) {
+            DetectedPattern& pattern = detectedPatterns_[patternCount_++];
+            pattern.pattern_id = patternCount_;
+            snprintf(pattern.name, sizeof(pattern.name), "KeyLearning_%u", patternCount_);
+            pattern.primary_category = CAT_TDM_KEYFOB;
+            pattern.confidence = 0.85;
+            snprintf(pattern.description, sizeof(pattern.description), 
+                     "Key Learning sequence detected");
+            return true;
+        }
+    }
+    
+    return false;
+}
+
+void SuzukiReverseEngineering::analyzeChunk(uint16_t start_idx, uint16_t end_idx) {
+    // Análisis incremental para no bloquear
+    for (uint16_t i = start_idx; i < end_idx && i < captureCount_; i++) {
+        classifyFrame(capturedFrames_[i]);
+        capturedFrames_[i].entropy = calculateEntropy(capturedFrames_[i].data, 
+                                                       capturedFrames_[i].dlc);
+    }
+}
+
+bool SuzukiReverseEngineering::isUDSFrame(uint32_t id, const uint8_t* data, uint8_t dlc) {
+    // IDs típicos UDS
+    if ((id >= 0x7E0 && id <= 0x7EF) || (id >= 0x700 && id <= 0x7FF)) {
+        if (dlc > 0 && (data[0] > 0 || (dlc > 1 && data[1] > 0))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  MOTOR DE APRENDIZAJE AUTOMÁTICO
+// ═══════════════════════════════════════════════════════════════════════
+
+uint8_t SuzukiReverseEngineering::learnSequencesFromCapture() {
+    if (!learnedSequences_) return 0;
+    
+    Serial.println("[REVENG] 🧪 Aprendiendo secuencias de captura...");
+    
+    learnedSeqCount_ = 0;
+    
+    // Analizar correlaciones para aprender secuencias
+    for (uint16_t i = 0; i < correlationCount_ && learnedSeqCount_ < MAX_SEQUENCES_LEARNED; i++) {
+        RequestResponsePair& pair = correlations_[i];
+        
+        if (pair.is_positive) {
+            // Esta es una secuencia válida request→positive response
+            LearnedSequence& seq = learnedSequences_[learnedSeqCount_];
+            
+            snprintf(seq.name, sizeof(seq.name), "Seq_UDS_0x%02X_%u", 
+                     pair.service, learnedSeqCount_);
+            snprintf(seq.description, sizeof(seq.description), 
+                     "UDS Service 0x%02X with positive response", pair.service);
+            
+            // Agregar request como step 0
+            RevEngFrame& req = capturedFrames_[pair.request_idx];
+            seq.steps[0].id = req.id;
+            memcpy(seq.steps[0].data, req.data, req.dlc);
+            seq.steps[0].dlc = req.dlc;
+            seq.steps[0].delay_after_ms = pair.response_time_ms;
+            seq.steps[0].use_canhs = !req.is_swcan;
+            seq.steps[0].wait_response = true;
+            seq.steps[0].expected_response_id = capturedFrames_[pair.response_idx].id;
+            
+            seq.step_count = 1;
+            seq.learned_at_ms = millis();
+            seq.replay_count = 0;
+            seq.success_rate = 0.0;
+            
+            learnedSeqCount_++;
+        }
+    }
+    
+    Serial.printf("[REVENG] ✅ Aprendidas %u secuencias\n", learnedSeqCount_);
+    return learnedSeqCount_;
+}
+
+bool SuzukiReverseEngineering::generateFunctionFromPattern(uint16_t pattern_id, const char* name) {
+    // TODO: Generar código C++ ejecutable a partir de patrón
+    // Por ahora, solo validar que el patrón existe
+    for (uint8_t i = 0; i < patternCount_; i++) {
+        if (detectedPatterns_[i].pattern_id == pattern_id) {
+            Serial.printf("[REVENG] 📝 Generando función '%s' desde patrón %u\n", name, pattern_id);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  DATA ACCESS
+// ═══════════════════════════════════════════════════════════════════════
+
+const DetectedPattern* SuzukiReverseEngineering::getDetectedPatterns(uint8_t& count) const {
+    count = patternCount_;
+    return detectedPatterns_;
+}
+
+const RequestResponsePair* SuzukiReverseEngineering::getCorrelations(uint16_t& count) const {
+    count = correlationCount_;
+    return correlations_;
+}
+
+const IDStatistics* SuzukiReverseEngineering::getIDStatistics(uint8_t& count) const {
+    count = idStatsCount_;
+    return idStats_;
+}
+
+const LearnedSequence* SuzukiReverseEngineering::getLearnedSequences(uint8_t& count) const {
+    count = learnedSeqCount_;
+    return learnedSequences_;
+}
+
+const char* SuzukiReverseEngineering::categoryToString(FrameCategory cat) {
+    switch (cat) {
+        case CAT_UNKNOWN: return "Unknown";
+        case CAT_UDS_REQUEST: return "UDS Request";
+        case CAT_UDS_RESPONSE: return "UDS Response";
+        case CAT_UDS_NEGATIVE_RESPONSE: return "UDS NRC";
+        case CAT_TDM_KEYFOB: return "TDM KeyFob";
+        case CAT_TDM_PRESENCE: return "TDM Presence";
+        case CAT_PERIODIC_HEARTBEAT: return "Periodic";
+        case CAT_STATE_CHANGE: return "State Change";
+        case CAT_SECURITY_SEED: return "Security Seed";
+        case CAT_SECURITY_KEY: return "Security Key";
+        case CAT_SESSION_CONTROL: return "Session Control";
+        case CAT_MEMORY_OPERATION: return "Memory Op";
+        case CAT_DTC_OPERATION: return "DTC Op";
+        case CAT_DATA_TRANSFER: return "Data Transfer";
+        case CAT_ENCRYPTED_DATA: return "Encrypted";
+        default: return "???";
+    }
+}
+
+String SuzukiReverseEngineering::getAnalysisStatus() const {
+    String status = "Patterns: " + String(patternCount_);
+    status += ", Correlations: " + String(correlationCount_);
+    status += ", IDs: " + String(idStatsCount_);
+    status += ", Learned: " + String(learnedSeqCount_);
+    return status;
+}
+
+void SuzukiReverseEngineering::decodeUDSFrame(RevEngFrame& frame) {
+    // ISO-TP: primer byte = longitud si <8
+    uint8_t sid_offset = (frame.dlc > 0 && frame.data[0] <= 7) ? 1 : 0;
+    if (sid_offset + 1 > frame.dlc) {
+        snprintf(frame.decoded, sizeof(frame.decoded), "Invalid UDS");
+        return;
+    }
+
+    uint8_t sid = frame.data[sid_offset];
+    frame.uds_service = sid;
+
+    // Respuesta negativa
+    if (sid == 0x7F) {
+        if (sid_offset + 2 < frame.dlc) {
+            uint8_t failed_service = frame.data[sid_offset + 1];
+            uint8_t nrc = frame.data[sid_offset + 2];
+            frame.uds_subfunction = nrc;
+            snprintf(frame.decoded, sizeof(frame.decoded), "NRC 0x%02X: %s (Service 0x%02X)",
+                     nrc, nrcToString(nrc), failed_service);
+        } else {
+            snprintf(frame.decoded, sizeof(frame.decoded), "Negative Response");
+        }
+        return;
+    }
+
+    // Respuesta positiva (+0x40)
+    bool is_response = (sid >= 0x40);
+    uint8_t base_sid = is_response ? (sid - 0x40) : sid;
+
+    switch (base_sid) {
+        case 0x10:
+            frame.uds_subfunction = (sid_offset + 1 < frame.dlc) ? frame.data[sid_offset + 1] : 0;
+            snprintf(frame.decoded, sizeof(frame.decoded), "%s DiagSession 0x%02X",
+                     is_response ? "Resp" : "Req", frame.uds_subfunction);
+            break;
+        case 0x22:
+            if (sid_offset + 2 < frame.dlc) {
+                uint16_t did = (frame.data[sid_offset + 1] << 8) | frame.data[sid_offset + 2];
+                snprintf(frame.decoded, sizeof(frame.decoded), "%s ReadDID 0x%04X (%s)",
+                         is_response ? "Resp" : "Req", did, didToString(did));
+            } else {
+                snprintf(frame.decoded, sizeof(frame.decoded), "%s ReadDID",
+                         is_response ? "Resp" : "Req");
+            }
+            break;
+        case 0x27:
+            frame.uds_subfunction = (sid_offset + 1 < frame.dlc) ? frame.data[sid_offset + 1] : 0;
+            snprintf(frame.decoded, sizeof(frame.decoded), "%s SecurityAccess Level 0x%02X",
+                     is_response ? "Resp" : "Req", frame.uds_subfunction);
+            break;
+        case 0x2E:
+            if (sid_offset + 2 < frame.dlc) {
+                uint16_t did = (frame.data[sid_offset + 1] << 8) | frame.data[sid_offset + 2];
+                snprintf(frame.decoded, sizeof(frame.decoded), "%s WriteDID 0x%04X",
+                         is_response ? "Resp" : "Req", did);
+            } else {
+                snprintf(frame.decoded, sizeof(frame.decoded), "%s WriteDID",
+                         is_response ? "Resp" : "Req");
+            }
+            break;
+        case 0x3E:
+            snprintf(frame.decoded, sizeof(frame.decoded), "%s TesterPresent",
+                     is_response ? "Resp" : "Req");
+            break;
+        default:
+            snprintf(frame.decoded, sizeof(frame.decoded), "%s Service 0x%02X",
+                     is_response ? "Resp" : "Req", base_sid);
+    }
+}
+
+String SuzukiReverseEngineering::exportCaptureJSON(bool include_analysis) {
+    DynamicJsonDocument doc(16384);
+    
+    doc["version"] = "7.0";
+    doc["count"] = captureCount_;
+    doc["duration_ms"] = millis() - captureStartMs_;
+    doc["mode"] = (uint8_t)captureMode_;
+    
+    if (include_analysis) {
+        doc["patterns_detected"] = patternCount_;
+        doc["correlations"] = correlationCount_;
+        doc["unique_ids"] = idStatsCount_;
+        doc["learned_sequences"] = learnedSeqCount_;
+    }
+    
+    JsonArray frames = doc.createNestedArray("frames");
+    
+    // Exportar solo frames más relevantes si hay muchos (evitar overflow)
+    uint16_t max_export = (captureCount_ > 1000) ? 1000 : captureCount_;
+    
+    for (uint16_t i = 0; i < max_export; i++) {
+        RevEngFrame& f = capturedFrames_[i];
+        JsonObject obj = frames.createNestedObject();
+        
+        obj["ts"] = f.timestamp_ms;
+        obj["id"] = f.id;
+        obj["bus"] = f.is_swcan ? "SWCAN" : "CANHS";
+        
+        String dataStr = "";
+        for (uint8_t j = 0; j < f.dlc; j++) {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%02X ", f.data[j]);
+            dataStr += hex;
+        }
+        obj["data"] = dataStr;
+        
+        if (include_analysis) {
+            obj["category"] = categoryToString(f.category);
+            if (f.entropy > 0) obj["entropy"] = f.entropy;
+            if (f.correlated_idx >= 0) obj["correlated"] = f.correlated_idx;
+            if (f.response_time_ms > 0) obj["resp_time"] = f.response_time_ms;
+        }
+        
+        if (f.is_uds) {
+            obj["uds"] = true;
+            obj["service"] = f.uds_service;
+            obj["decoded"] = f.decoded;
+        }
+    }
+
+    String output;
+    serializeJson(doc, output);
+    return output;
+}
+
+String SuzukiReverseEngineering::exportCaptureCSV() {
+    String csv = "Timestamp,ID,Bus,DLC,Data,UDS,Decoded\n";
+    
+    for (uint16_t i = 0; i < captureCount_; i++) {
+        RevEngFrame& f = capturedFrames_[i];
+        csv += String(f.timestamp_ms) + ",";
+        csv += "0x" + String(f.id, HEX) + ",";
+        csv += (f.is_swcan ? "SWCAN" : "CANHS") + String(",");
+        csv += String(f.dlc) + ",\"";
+        
+        for (uint8_t j = 0; j < f.dlc; j++) {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%02X ", f.data[j]);
+            csv += hex;
+        }
+        csv += "\",";
+        csv += (f.is_uds ? "YES" : "NO") + String(",\"");
+        csv += String(f.decoded) + "\"\n";
+    }
+    
+    return csv;
+}
+
+void SuzukiReverseEngineering::clearCapture() {
+    captureCount_ = 0;
+    lastAnalyzedIdx_ = 0;
+    patternCount_ = 0;
+    correlationCount_ = 0;
+    idStatsCount_ = 0;
+    learnedSeqCount_ = 0;
+    
+    if (capturedFrames_) memset(capturedFrames_, 0, captureCapacity_ * sizeof(RevEngFrame));
+    if (detectedPatterns_) memset(detectedPatterns_, 0, MAX_PATTERNS_DETECTED * sizeof(DetectedPattern));
+    if (correlations_) memset(correlations_, 0, MAX_CORRELATIONS * sizeof(RequestResponsePair));
+    if (idStats_) memset(idStats_, 0, MAX_UNIQUE_IDS * sizeof(IDStatistics));
+    if (learnedSequences_) memset(learnedSequences_, 0, MAX_SEQUENCES_LEARNED * sizeof(LearnedSequence));
+    
+    Serial.println("[REVENG] 🗑️  Captura y análisis limpiados");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  OPERACIONES UDS — LECTURA DE DIDs
+// ═══════════════════════════════════════════════════════════════════════
+
+bool SuzukiReverseEngineering::readDID(uint16_t did, DIDResult& result, bool use_canhs) {
+    result.did = did;
+    result.success = false;
+    result.length = 0;
+    result.nrc = 0;
+
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;  // ECM (CANHS) o BCM (SWCAN)
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    uint8_t request[3] = {0x22, (uint8_t)(did >> 8), (uint8_t)(did & 0xFF)};
+    uint8_t response[255];
+    uint8_t resp_len = 0;
+
+    if (!sendUDSRequest(tx_id, rx_id, request, 3, response, resp_len, use_canhs)) {
+        strcpy(result.description, "No response");
+        return false;
+    }
+
+    // Verificar respuesta positiva (0x62 = 0x22 + 0x40)
+    if (resp_len >= 3 && response[0] == 0x62) {
+        uint16_t resp_did = (response[1] << 8) | response[2];
+        if (resp_did == did) {
+            result.success = true;
+            result.length = resp_len - 3;
+            memcpy(result.data, response + 3, result.length);
+            snprintf(result.description, sizeof(result.description), "%s", didToString(did));
+            return true;
+        }
+    }
+
+    // Respuesta negativa
+    if (resp_len >= 3 && response[0] == 0x7F) {
+        result.nrc = response[2];
+        snprintf(result.description, sizeof(result.description), "NRC: %s", nrcToString(result.nrc));
+    }
+
+    return false;
+}
+
+bool SuzukiReverseEngineering::readVIN(char vin[18]) {
+    DIDResult result;
+    if (!readDID(DID_VIN, result, true)) {  // VIN siempre en ECM (CANHS)
+        return false;
+    }
+
+    if (result.length >= 17) {
+        memcpy(vin, result.data, 17);
+        vin[17] = '\0';
+        return true;
+    }
+
+    return false;
+}
+
+bool SuzukiReverseEngineering::readECUSoftwareVersion(char version[32]) {
+    DIDResult result;
+    if (!readDID(DID_ECU_SW_VERSION, result, true)) {
+        return false;
+    }
+
+    if (result.length > 0) {
+        uint8_t copy_len = (result.length < 31) ? result.length : 31;
+        memcpy(version, result.data, copy_len);
+        version[copy_len] = '\0';
+        return true;
+    }
+
+    return false;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  OPERACIONES UDS — ESCRITURA
+// ═══════════════════════════════════════════════════════════════════════
+
+bool SuzukiReverseEngineering::writeDID(uint16_t did, const uint8_t* data, uint8_t length, bool use_canhs) {
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    uint8_t request[255];
+    request[0] = 0x2E;  // WriteDID
+    request[1] = (uint8_t)(did >> 8);
+    request[2] = (uint8_t)(did & 0xFF);
+    memcpy(request + 3, data, length);
+
+    uint8_t response[255];
+    uint8_t resp_len = 0;
+
+    if (!sendUDSRequest(tx_id, rx_id, request, 3 + length, response, resp_len, use_canhs)) {
+        lastError_ = "No response to WriteDID";
+        return false;
+    }
+
+    // Verificar respuesta positiva (0x6E = 0x2E + 0x40)
+    if (resp_len >= 3 && response[0] == 0x6E) {
+        uint16_t resp_did = (response[1] << 8) | response[2];
+        if (resp_did == did) {
+            return true;
+        }
+    }
+
+    if (resp_len >= 3 && response[0] == 0x7F) {
+        lastError_ = "WriteDID NRC: " + String(nrcToString(response[2]));
+    }
+
+    return false;
+}
+
+bool SuzukiReverseEngineering::writeVIN(const char* vin) {
+    if (strlen(vin) != 17) {
+        lastError_ = "VIN must be 17 characters";
+        Serial.println("[REVENG] ❌ VIN inválido (debe ser 17 caracteres)");
+        return false;
+    }
+
+    Serial.println("[REVENG] 📝 Iniciando escritura VIN...");
+
+    // 1. Entrar a sesión de programación
+    if (!enterProgrammingSession(true)) {
+        lastError_ = "Cannot enter programming session";
+        Serial.println("[REVENG] ❌ No se pudo entrar a sesión programación");
+        return false;
+    }
+    delay(100);
+
+    // 2. Desbloquear seguridad
+    if (!unlockSecurity(true)) {
+        lastError_ = "Security unlock failed";
+        Serial.println("[REVENG] ❌ No se pudo desbloquear seguridad");
+        return false;
+    }
+    delay(100);
+
+    // 3. Escribir VIN
+    Serial.printf("[REVENG] 📝 Escribiendo VIN: %s\n", vin);
+    bool success = writeDID(DID_VIN, (const uint8_t*)vin, 17, true);
+
+    // 4. Verificar escritura
+    if (success) {
+        delay(200);
+        char verify[18];
+        if (readVIN(verify)) {
+            if (strcmp(vin, verify) == 0) {
+                Serial.println("[REVENG] ✅ VIN escrito y verificado correctamente");
+                return true;
+            } else {
+                lastError_ = "VIN verification failed";
+                Serial.printf("[REVENG] ⚠️  VIN verificado pero no coincide: %s\n", verify);
+            }
+        }
+    }
+
+    // 5. Volver a sesión default
+    returnToDefaultSession(true);
+
+    return success;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  CONTROL DE SESIÓN
+// ═══════════════════════════════════════════════════════════════════════
+
+bool SuzukiReverseEngineering::enterExtendedSession(bool use_canhs) {
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    uint8_t request[2] = {0x10, UDS_SESSION_EXTENDED};
+    uint8_t response[8];
+    uint8_t resp_len = 0;
+
+    Serial.printf("[REVENG] 🔓 Entrando a sesión extendida (%s)...\n", 
+                  use_canhs ? "CANHS" : "SWCAN");
+
+    if (!sendUDSRequest(tx_id, rx_id, request, 2, response, resp_len, use_canhs)) {
+        return false;
+    }
+
+    if (resp_len >= 2 && response[0] == 0x50 && response[1] == UDS_SESSION_EXTENDED) {
+        Serial.println("[REVENG] ✅ Sesión extendida activa");
+        return true;
+    }
+
+    return false;
+}
+
+bool SuzukiReverseEngineering::enterProgrammingSession(bool use_canhs) {
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    uint8_t request[2] = {0x10, UDS_SESSION_PROGRAMMING};
+    uint8_t response[8];
+    uint8_t resp_len = 0;
+
+    Serial.printf("[REVENG] 🔓 Entrando a sesión programación (%s)...\n", 
+                  use_canhs ? "CANHS" : "SWCAN");
+
+    if (!sendUDSRequest(tx_id, rx_id, request, 2, response, resp_len, use_canhs)) {
+        return false;
+    }
+
+    if (resp_len >= 2 && response[0] == 0x50 && response[1] == UDS_SESSION_PROGRAMMING) {
+        Serial.println("[REVENG] ✅ Sesión programación activa");
+        return true;
+    }
+
+    return false;
+}
+
+bool SuzukiReverseEngineering::returnToDefaultSession(bool use_canhs) {
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    uint8_t request[2] = {0x10, UDS_SESSION_DEFAULT};
+    uint8_t response[8];
+    uint8_t resp_len = 0;
+
+    if (sendUDSRequest(tx_id, rx_id, request, 2, response, resp_len, use_canhs)) {
+        Serial.println("[REVENG] 🔄 Sesión default restaurada");
+        return true;
+    }
+    return false;
+}
+
+bool SuzukiReverseEngineering::sendTesterPresent(bool use_canhs) {
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    uint8_t request[2] = {0x3E, 0x00};
+    uint8_t response[8];
+    uint8_t resp_len = 0;
+
+    return sendUDSRequest(tx_id, rx_id, request, 2, response, resp_len, use_canhs);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SEGURIDAD UDS
+// ═══════════════════════════════════════════════════════════════════════
+
+bool SuzukiReverseEngineering::unlockSecurity(bool use_canhs) {
+    uint32_t tx_id = use_canhs ? 0x7E0 : 0x7E1;
+    uint32_t rx_id = use_canhs ? 0x7E8 : 0x7E9;
+
+    Serial.printf("[REVENG] 🔐 Desbloqueando seguridad (%s)...\n", 
+                  use_canhs ? "ECM" : "BCM");
+
+    // Paso 1: Request seed (nivel 0x01)
+    uint8_t req_seed[2] = {0x27, 0x01};
+    uint8_t resp_seed[8];
+    uint8_t seed_len = 0;
+
+    if (!sendUDSRequest(tx_id, rx_id, req_seed, 2, resp_seed, seed_len, use_canhs)) {
+        Serial.println("[REVENG] ❌ No response to seed request");
+        return false;
+    }
+
+    if (seed_len < 6 || resp_seed[0] != 0x67) {
+        Serial.println("[REVENG] ❌ Invalid seed response");
+        return false;
+    }
+
+    // Extraer seed (4 bytes después de SID+subfunción)
+    uint32_t seed = (resp_seed[2] << 24) | (resp_seed[3] << 16) | 
+                    (resp_seed[4] << 8) | resp_seed[5];
+
+    Serial.printf("[REVENG] 🔑 Seed recibido: 0x%08X\n", seed);
+
+    // Guardar estado
+    if (use_canhs) {
+        securityState_.seed_ecm = seed;
+    } else {
+        securityState_.seed_bcm = seed;
+    }
+
+    // Paso 2: Calcular key
+    uint32_t key = calculateSeedToKey(seed, 0x01);
+    Serial.printf("[REVENG] 🔑 Key calculado: 0x%08X\n", key);
+
+    // Paso 3: Send key (nivel 0x02)
+    uint8_t req_key[6] = {0x27, 0x02, 
+                          (uint8_t)(key >> 24), (uint8_t)(key >> 16),
+                          (uint8_t)(key >> 8), (uint8_t)(key & 0xFF)};
+    uint8_t resp_key[8];
+    uint8_t key_len = 0;
+
+    if (!sendUDSRequest(tx_id, rx_id, req_key, 6, resp_key, key_len, use_canhs)) {
+        Serial.println("[REVENG] ❌ No response to key");
+        if (use_canhs) securityState_.attempts_ecm++;
+        else securityState_.attempts_bcm++;
+        return false;
+    }
+
+    if (key_len >= 2 && resp_key[0] == 0x67 && resp_key[1] == 0x02) {
+        Serial.println("[REVENG] ✅ Seguridad desbloqueada!");
+        if (use_canhs) {
+            securityState_.unlocked_ecm = true;
+            securityState_.attempts_ecm = 0;
+        } else {
+            securityState_.unlocked_bcm = true;
+            securityState_.attempts_bcm = 0;
+        }
+        return true;
+    }
+
+    // Falló
+    if (resp_key[0] == 0x7F) {
+        Serial.printf("[REVENG] ❌ Security failed: %s\n", nrcToString(resp_key[2]));
+    }
+
+    if (use_canhs) securityState_.attempts_ecm++;
+    else securityState_.attempts_bcm++;
+
+    return false;
+}
+
+uint32_t SuzukiReverseEngineering::calculateSeedToKey(uint32_t seed, uint8_t level) {
+    // ALGORITMO SEED-TO-KEY SUZUKI (EXPERIMENTAL)
+    // Basado en análisis de capturas reales
+    // ⚠️ Este es un ejemplo simplificado, necesita reverse engineering real
+    
+    // Método 1: XOR simple (común en algunas ECUs antiguas)
+    uint32_t key = seed ^ 0x12345678;
+    
+    // Método 2: Rotación + complemento (experimental)
+    // uint32_t key = ~((seed << 3) | (seed >> 29));
+    
+    // Método 3: Operaciones aritméticas (necesita captura real)
+    // uint32_t key = (seed * 0xABCD) + 0x1234;
+    
+    return key;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  NON-BLOCKING DID SCANNER v7.0
+// ═══════════════════════════════════════════════════════════════════════
+
+void SuzukiReverseEngineering::startDIDScan(uint16_t start_did, uint16_t end_did, bool use_canhs) {
+    didScanActive_ = true;
+    didScanStart_ = start_did;
+    didScanEnd_ = end_did;
+    didScanCurrent_ = start_did;
+    didScanUseCANHS_ = use_canhs;
+    didResultCount_ = 0;
+    lastDIDScanMs_ = 0;
+    
+    Serial.printf("[REVENG] 🔍 DID scan iniciado: 0x%04X-0x%04X (%s)\n", 
+                  start_did, end_did, use_canhs ? "CANHS" : "SWCAN");
+}
+
+void SuzukiReverseEngineering::stopDIDScan() {
+    didScanActive_ = false;
+    Serial.printf("[REVENG] ✅ DID scan detenido. Resultados: %u DIDs\n", didResultCount_);
+}
+
+uint16_t SuzukiReverseEngineering::getDIDScanProgress() const {
+    if (!didScanActive_) return 0;
+    return didScanCurrent_ - didScanStart_;
+}
+
+const DIDResult* SuzukiReverseEngineering::getDIDResults(uint16_t& count) const {
+    count = didResultCount_;
+    return didResults_;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  TEMPLATES DE INYECCIÓN TDM
+// ═══════════════════════════════════════════════════════════════════════
+
+void SuzukiReverseEngineering::injectTDM641Template() {
+    uint8_t data[8] = {0x01, 0xBD, 0xDF, 0xDB, 0x40, 0x00, 0x00, 0x00};
+    injectFrameImmediate(0x641, data, 8, INJ_BUS_SWCAN);
+}
+
+void SuzukiReverseEngineering::injectTDM621Template() {
+    uint8_t data[4] = {0x01, 0xBD, 0xDF, 0xDB};
+    injectFrameImmediate(0x621, data, 4, INJ_BUS_SWCAN);
+}
+
+void SuzukiReverseEngineering::injectKeyLearningSequence() {
+    Serial.println("[REVENG] 🔑 Iniciando secuencia Key Learning...");
+    
+    // 1. Extended Session
+    if (!enterExtendedSession(false)) {
+        Serial.println("[REVENG] ❌ Failed: Extended Session");
+        return;
+    }
+    delay(100);
+    
+    // 2. Security Unlock
+    if (!unlockSecurity(false)) {
+        Serial.println("[REVENG] ❌ Failed: Security Unlock");
+        return;
+    }
+    delay(100);
+    
+    // 3. TDM Presence
+    injectTDM621Template();
+    delay(50);
+    
+    // 4. TDM Key Fob
+    injectTDM641Template();
+    delay(50);
+    
+    Serial.println("[REVENG] ✅ Secuencia Key Learning completada");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SEGURIDAD ADAPTATIVA
+// ═══════════════════════════════════════════════════════════════════════
+
+bool SuzukiReverseEngineering::unlockSecurityAdaptive() {
+    Serial.println("[REVENG] 🔐 Security unlock adaptativo (múltiples algoritmos)...");
+    
+    // Algoritmo 1: Estándar Suzuki
+    if (unlockSecurity(false)) {
+        strcpy(securityState_.algorithm_name, "Suzuki Standard");
+        securityState_.algorithm_known = true;
+        return true;
+    }
+    
+    // Algoritmo 2: Try CANHS
+    delay(500);
+    if (unlockSecurity(true)) {
+        strcpy(securityState_.algorithm_name, "CANHS Standard");
+        securityState_.algorithm_known = true;
+        return true;
+    }
+    
+    Serial.println("[REVENG] ❌ Todos los algoritmos fallaron");
+    return false;
+}
+
+bool SuzukiReverseEngineering::trySeedToKeyAlgorithm(uint32_t seed, const char* algo_name, uint32_t& key) {
+    // TODO: Implementar múltiples algoritmos
+    // Por ahora usa calculateSeedToKey
+    key = calculateSeedToKey(seed, 0x01);
+    return true;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  INYECCIÓN INTELIGENTE
+// ═══════════════════════════════════════════════════════════════════════
+
+void SuzukiReverseEngineering::injectFrameImmediate(uint32_t id, const uint8_t* data, uint8_t dlc, InjectionBus bus) {
+    if (bus == INJ_BUS_SWCAN && swcan_) {
+        uint8_t data_copy[8];
+        memcpy(data_copy, data, dlc);
+        swcan_->sendMessage(id, data_copy, dlc);
+        Serial.printf("[REVENG] 💉 SWCAN TX → 0x%03X [%d]: ", id, dlc);
+        for (uint8_t i = 0; i < dlc; i++) Serial.printf("%02X ", data[i]);
+        Serial.println();
+    } else if (bus == INJ_BUS_CANHS && diag_) {
+        Serial.printf("[REVENG] 💉 CANHS TX → 0x%03X [%d]: ", id, dlc);
+        for (uint8_t i = 0; i < dlc; i++) Serial.printf("%02X ", data[i]);
+        Serial.println();
+        // TODO: Implementar envío directo CANHS
+    }
+}
+
+bool SuzukiReverseEngineering::replayLearnedSequence(uint8_t sequence_idx, bool modify) {
+    if (sequence_idx >= learnedSeqCount_) return false;
+    
+    LearnedSequence& seq = learnedSequences_[sequence_idx];
+    Serial.printf("[REVENG] 🔁 Reproduciendo secuencia: %s\n", seq.name);
+    
+    for (uint8_t i = 0; i < seq.step_count; i++) {
+        LearnedSequence::SequenceStep& step = seq.steps[i];
+        
+        InjectionBus bus = step.use_canhs ? INJ_BUS_CANHS : INJ_BUS_SWCAN;
+        injectFrameImmediate(step.id, step.data, step.dlc, bus);
+        
+        if (step.delay_after_ms > 0) {
+            delay(step.delay_after_ms);
+        }
+    }
+    
+    seq.replay_count++;
+    return true;
+}
+
+bool SuzukiReverseEngineering::replayPattern(uint16_t pattern_id) {
+    // TODO: Implementar replay de patrón detectado
+    return false;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  EXPORTACIÓN PROFESIONAL v7.0
+// ═══════════════════════════════════════════════════════════════════════
+
+String SuzukiReverseEngineering::exportPatternsJSON() {
+    if (!detectedPatterns_) return "{}";
+    
+    DynamicJsonDocument doc(8192);
+    JsonArray patterns = doc.createNestedArray("patterns");
+    
+    for (uint8_t i = 0; i < patternCount_; i++) {
+        DetectedPattern& p = detectedPatterns_[i];
+        JsonObject obj = patterns.createNestedObject();
+        
+        obj["id"] = p.pattern_id;
+        obj["name"] = p.name;
+        obj["category"] = categoryToString(p.primary_category);
+        obj["confidence"] = p.confidence;
+        obj["description"] = p.description;
+    }
+    
+    String output;
+    serializeJson(doc, output);
+    return output;
+}
+
+String SuzukiReverseEngineering::exportLearnedSequencesJSON() {
+    if (!learnedSequences_) return "{}";
+    
+    DynamicJsonDocument doc(16384);
+    JsonArray sequences = doc.createNestedArray("sequences");
+    
+    for (uint8_t i = 0; i < learnedSeqCount_; i++) {
+        LearnedSequence& seq = learnedSequences_[i];
+        JsonObject obj = sequences.createNestedObject();
+        
+        obj["name"] = seq.name;
+        obj["description"] = seq.description;
+        obj["step_count"] = seq.step_count;
+        obj["success_rate"] = seq.success_rate;
+        
+        JsonArray steps = obj.createNestedArray("steps");
+        for (uint8_t j = 0; j < seq.step_count; j++) {
+            JsonObject step = steps.createNestedObject();
+            step["id"] = seq.steps[j].id;
+            step["delay_ms"] = seq.steps[j].delay_after_ms;
+            
+            String dataStr = "";
+            for (uint8_t k = 0; k < seq.steps[j].dlc; k++) {
+                char hex[4];
+                snprintf(hex, sizeof(hex), "%02X ", seq.steps[j].data[k]);
+                dataStr += hex;
+            }
+            step["data"] = dataStr;
+        }
+    }
+    
+    String output;
+    serializeJson(doc, output);
+    return output;
+}
+
+String SuzukiReverseEngineering::exportStatisticsReport() {
+    String report = "# Reverse Engineering Analysis Report\n\n";
+    
+    report += "## Summary\n";
+    report += "- **Total Frames**: " + String(captureCount_) + "\n";
+    report += "- **Duration**: " + String((millis() - captureStartMs_) / 1000) + "s\n";
+    report += "- **Patterns Detected**: " + String(patternCount_) + "\n";
+    report += "- **Correlations**: " + String(correlationCount_) + "\n";
+    report += "- **Unique IDs**: " + String(idStatsCount_) + "\n";
+    report += "- **Learned Sequences**: " + String(learnedSeqCount_) + "\n\n";
+    
+    if (captureCount_ > 0) {
+        report += "## Frame Categories\n";
+        uint16_t cat_counts[16] = {0};
+        for (uint16_t i = 0; i < captureCount_; i++) {
+            cat_counts[capturedFrames_[i].category]++;
+        }
+        for (uint8_t i = 0; i < 16; i++) {
+            if (cat_counts[i] > 0) {
+                report += "- **" + String(categoryToString((FrameCategory)i)) + "**: ";
+                report += String(cat_counts[i]) + " frames\n";
+            }
+        }
+    }
+    
+    if (idStatsCount_ > 0) {
+        report += "\n## ID Statistics\n";
+        for (uint8_t i = 0; i < idStatsCount_ && i < 20; i++) {
+            report += "- **0x" + String(idStats_[i].can_id, HEX) + "**: ";
+            report += String(idStats_[i].frame_count) + " frames, ";
+            report += "Entropy: " + String(idStats_[i].avg_entropy, 2) + "\n";
+        }
+    }
+    
+    if (correlationCount_ > 0) {
+        report += "\n## Request-Response Pairs\n";
+        for (uint16_t i = 0; i < correlationCount_ && i < 50; i++) {
+            RequestResponsePair& pair = correlations_[i];
+            report += "- Service 0x" + String(pair.service, HEX) + ": ";
+            report += String(pair.response_time_ms) + "ms, ";
+            report += pair.is_positive ? "Positive" : "Negative";
+            if (!pair.is_positive) report += " (NRC 0x" + String(pair.nrc, HEX) + ")";
+            report += "\n";
+        }
+    }
+    
+    return report;
+}
+
+void SuzukiReverseEngineering::feedWatchdog() {
+    // Feed ESP32 watchdog durante operaciones largas
+    vTaskDelay(pdMS_TO_TICKS(1));
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  FUNCIONES INTERNAS
+// ═══════════════════════════════════════════════════════════════════════
+
+bool SuzukiReverseEngineering::sendUDSRequest(uint32_t tx_id, uint32_t rx_id, 
+                                               const uint8_t* request, uint8_t req_len,
+                                               uint8_t* response, uint8_t& resp_len,
+                                               bool use_canhs) {
+    if (!diag_) return false;
+
+    uint32_t start_ms = millis();
+
+    if (use_canhs) {
+        // TODO: Usar UDS client CANHS cuando esté disponible
+        // Por ahora usar el SWCANDiagEngine (puede funcionar si está en HS mode)
+    }
+
+    // Usar SWCAN UDS (temporal hasta implementar CANHS directo)
+    // El SWCANDiagEngine puede enviar por HS si hsUds_ está configurado
+    
+    // Enviar request (simplificado, necesita ISO-TP completo)
+    if (use_canhs) {
+        // Placeholder: necesita implementación ISO-TP en CANHS
+        resp_len = 0;
+        return false;
+    } else {
+        // SWCAN via driver
+        if (swcan_) {
+            uint8_t req_copy[255];
+            memcpy(req_copy, request, req_len);
+            swcan_->sendMessage(tx_id, req_copy, req_len);
+            
+            // Esperar respuesta (simplificado, necesita callback real)
+            delay(100);
+            resp_len = 0;  // TODO: recibir respuesta real
+            
+            lastResponseTime_ = millis() - start_ms;
+            return false;  // Temporal hasta implementar recepción
+        }
+    }
+
+    return false;
+}
+
+const char* SuzukiReverseEngineering::nrcToString(uint8_t nrc) {
+    switch (nrc) {
+        case NRC_SERVICE_NOT_SUPPORTED: return "Service Not Supported";
+        case NRC_SUBFUNCTION_NOT_SUPPORTED: return "Subfunction Not Supported";
+        case NRC_INCORRECT_MESSAGE_LENGTH: return "Incorrect Message Length";
+        case NRC_CONDITIONS_NOT_CORRECT: return "Conditions Not Correct";
+        case NRC_REQUEST_OUT_OF_RANGE: return "Request Out Of Range";
+        case NRC_SECURITY_ACCESS_DENIED: return "Security Access Denied";
+        case NRC_INVALID_KEY: return "Invalid Key";
+        case NRC_EXCEEDED_ATTEMPTS: return "Exceeded Attempts";
+        case NRC_REQUIRED_TIME_NOT_EXPIRED: return "Required Time Not Expired";
+        default: return "Unknown NRC";
+    }
+}
+
+const char* SuzukiReverseEngineering::didToString(uint16_t did) {
+    switch (did) {
+        case DID_VIN: return "VIN";
+        case DID_VEHICLE_MODEL: return "Vehicle Model";
+        case DID_ECU_SW_VERSION: return "ECU SW Version";
+        case DID_ECU_HW_VERSION: return "ECU HW Version";
+        case DID_ECU_SUPPLIER: return "ECU Supplier";
+        case DID_IMMO_STATUS: return "Immo Status";
+        case DID_KEY_COUNT: return "Key Count";
+        case DID_PROGRAMMING_DATE: return "Programming Date";
+        default: return "Unknown DID";
+    }
+}
+
+const char* SuzukiReverseEngineering::serviceToString(uint8_t service) {
+    switch (service) {
+        case 0x10: return "DiagnosticSessionControl";
+        case 0x11: return "ECUReset";
+        case 0x22: return "ReadDataByIdentifier";
+        case 0x23: return "ReadMemoryByAddress";
+        case 0x27: return "SecurityAccess";
+        case 0x2E: return "WriteDataByIdentifier";
+        case 0x3D: return "WriteMemoryByAddress";
+        case 0x3E: return "TesterPresent";
+        case 0x14: return "ClearDiagnosticInformation";
+        case 0x19: return "ReadDTCInformation";
+        case 0x85: return "ControlDTCSetting";
+        default: return "Unknown Service";
+    }
+}

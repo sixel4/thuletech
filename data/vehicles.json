@@ -1,0 +1,39 @@
+{
+  "vehicles": [
+    {
+      "name": "Suzuki XL7",
+      "platform": "GM Theta",
+      "bus_type": "SWCAN",
+      "bus_speed": "33.3kbps",
+      "security_trinity": {
+        "bcm_request": "0x241",
+        "tdm_response": "0x641",
+        "presence": "0x621",
+        "security_status": "0x1F9",
+        "immobilizer": "0xF8"
+      },
+      "uds_config": {
+        "request_id": "0x7DF",
+        "response_id": "0x7E8",
+        "supported_pids": [
+          "0x01", "0x02", "0x03", "0x04", "0x05", "0x0A", "0x0B", "0x0C", "0x0D", "0x0E", "0x0F",
+          "0x10", "0x11", "0x1C", "0x1F", "0x20", "0x21", "0x22", "0x23", "0x24", "0x25"
+        ]
+      },
+      "diagnostic_pids": {
+        "engine_rpm": "0x0C",
+        "vehicle_speed": "0x0D",
+        "throttle_position": "0x11",
+        "engine_load": "0x04",
+        "coolant_temp": "0x05",
+        "intake_temp": "0x0F",
+        "maf_airflow": "0x10"
+      },
+      "tdm_timing": {
+        "response_delay_ms": 20,
+        "handshake_timeout_ms": 100,
+        "cycle_duration_sec": 600
+      }
+    }
+  ]
+}
